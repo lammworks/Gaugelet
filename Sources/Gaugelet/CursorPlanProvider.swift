@@ -981,7 +981,14 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         }
         if let primary {
             switch CursorPlanParser.interpret(statusCode: primary.statusCode, body: primary.body, now: now, source: .cursorPlan) {
-            case .snapshot(let snapshot), .signedOut(let snapshot):
+            case .snapshot(let snapshot):
+                return CursorFetchResult(snapshot: snapshot, statusCode: primary.statusCode)
+            case .signedOut(let snapshot):
+                // cursor.com can return CSRF 403 ("Invalid origin…") before auth runs.
+                // Do not treat that as a rejected token — try api2 with the same bearer.
+                if primary.statusCode == 403 {
+                    break
+                }
                 return CursorFetchResult(snapshot: snapshot, statusCode: primary.statusCode)
             case .retryFallback, .failed:
                 break
@@ -1126,6 +1133,10 @@ enum CursorPlanParser {
         now: Date,
         source: UsageSource
     ) -> CursorPlanRead {
+        if statusCode == 403, isBrowserOriginBlock(body) {
+            // Web dashboard CSRF — not an auth rejection. Caller should try api2.
+            return .retryFallback
+        }
         if statusCode == 401 || statusCode == 403 {
             return .signedOut(signedOutSnapshot(
                 now: now,
@@ -1617,6 +1628,16 @@ enum CursorPlanParser {
             return nil
         }
         return token
+    }
+
+    /// `POST https://cursor.com/api/...` rejects non-browser clients with CSRF 403.
+    static func isBrowserOriginBlock(_ body: Data) -> Bool {
+        guard body.count <= 4_096,
+              let text = String(data: body, encoding: .utf8)?.lowercased()
+        else { return false }
+        return text.contains("invalid origin")
+            || text.contains("state-changing request")
+            || text.contains("csrf")
     }
 
     static func sessionIdentity(for token: String) -> String? {
