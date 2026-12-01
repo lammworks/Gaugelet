@@ -108,6 +108,22 @@ final class UsageStore: ObservableObject {
     private var activityGeneration: UInt64 = 0
     private var lastRefreshAttempt: Date?
 
+    /// Most recent Codex refresh attempt, used to schedule the next idle wake.
+    var lastRefreshAttemptDate: Date? { lastRefreshAttempt }
+
+    /// Earliest allowance reset after the last refresh attempt, if any.
+    var upcomingResetDate: Date? {
+        let lastAttempt = lastRefreshAttempt ?? .distantPast
+        return snapshot?.limits.compactMap(\.resetDate)
+            .filter { $0 > lastAttempt }
+            .min()
+    }
+
+    /// Idle background refresh only runs against the live Codex provider.
+    var automaticBackgroundRefreshEnabled: Bool {
+        sourcePreference == .codexAppServer
+    }
+
     var menuBarLimit: UsageLimit? {
         if pinnedLimitID.hasPrefix("cursor:") {
             return cursorState.snapshot?.limits.first { $0.id == pinnedLimitID }
@@ -147,6 +163,7 @@ final class UsageStore: ObservableObject {
     private let provider: any UsageProviding
     private let cursorProvider: any CursorPlanFetching
     private let staleDataLifetime: TimeInterval
+    private let staleDataGracePeriod: TimeInterval
     private let now: () -> Date
     private var lastKnownGoodSnapshot: UsageSnapshot?
     private var lastKnownGoodReceivedAt: Date?
@@ -161,17 +178,25 @@ final class UsageStore: ObservableObject {
     private var cursorRefreshAllowsPrompt = false
     private var cursorStaleExpiryTask: Task<Void, Never>?
 
+    /// Base cache lifetime plus grace so a failed refresh at the polling boundary
+    /// can still keep the last successful reading briefly.
+    private var staleRetentionLimit: TimeInterval {
+        staleDataLifetime + staleDataGracePeriod
+    }
+
     init(
         defaults: UserDefaults = .standard,
         provider: any UsageProviding = CodexUsageProvider(),
         cursorProvider: any CursorPlanFetching = CursorPlanProvider(),
         staleDataLifetime: TimeInterval = 15 * 60,
+        staleDataGracePeriod: TimeInterval = GaugeletEnergyPolicy.staleCacheGracePeriod,
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
         self.provider = provider
         self.cursorProvider = cursorProvider
         self.staleDataLifetime = max(staleDataLifetime, 0)
+        self.staleDataGracePeriod = max(staleDataGracePeriod, 0)
         self.now = now
 
         let savedScenario = defaults.string(forKey: DefaultsKey.scenario)
@@ -296,7 +321,7 @@ final class UsageStore: ObservableObject {
                 canRetainStaleData(after: error),
                 let lastKnownGoodSnapshot,
                 let lastKnownGoodReceivedAt,
-                currentTime.timeIntervalSince(lastKnownGoodReceivedAt) < staleDataLifetime
+                currentTime.timeIntervalSince(lastKnownGoodReceivedAt) < staleRetentionLimit
             {
                 publish(.stale(
                     snapshot: lastKnownGoodSnapshot,
@@ -358,9 +383,10 @@ final class UsageStore: ObservableObject {
 
     private func scheduleStaleExpiry(snapshot: UsageSnapshot, errorMessage: String) {
         guard let lastKnownGoodReceivedAt else { return }
-        let expiryDate = lastKnownGoodReceivedAt.addingTimeInterval(staleDataLifetime)
+        let expiryDate = lastKnownGoodReceivedAt.addingTimeInterval(staleRetentionLimit)
         let delay = max(expiryDate.timeIntervalSince(now()), 0)
         let nanoseconds = UInt64(min(delay * 1_000_000_000, Double(UInt64.max)))
+        let retentionMinutes = Int(staleRetentionLimit / 60)
 
         staleExpiryTask = Task { [weak self] in
             do {
@@ -377,7 +403,7 @@ final class UsageStore: ObservableObject {
 
             self.clearLastKnownGoodSnapshot()
             self.publish(.unavailable(
-                errorMessage: "\(errorMessage) The last successful reading is older than 15 minutes."
+                errorMessage: "\(errorMessage) The last successful reading is older than \(retentionMinutes) minutes."
             ))
         }
     }
@@ -495,7 +521,7 @@ final class UsageStore: ObservableObject {
                 canRetainCursorStaleData(after: error),
                 let cursorLastKnownGoodSnapshot,
                 let cursorLastKnownGoodReceivedAt,
-                currentTime.timeIntervalSince(cursorLastKnownGoodReceivedAt) < staleDataLifetime
+                currentTime.timeIntervalSince(cursorLastKnownGoodReceivedAt) < staleRetentionLimit
             {
                 publishCursor(.stale(
                     snapshot: cursorLastKnownGoodSnapshot,
@@ -537,9 +563,10 @@ final class UsageStore: ObservableObject {
 
     private func scheduleCursorStaleExpiry(snapshot: UsageSnapshot, errorMessage: String) {
         guard let cursorLastKnownGoodReceivedAt else { return }
-        let expiryDate = cursorLastKnownGoodReceivedAt.addingTimeInterval(staleDataLifetime)
+        let expiryDate = cursorLastKnownGoodReceivedAt.addingTimeInterval(staleRetentionLimit)
         let delay = max(expiryDate.timeIntervalSince(now()), 0)
         let nanoseconds = UInt64(min(delay * 1_000_000_000, Double(UInt64.max)))
+        let retentionMinutes = Int(staleRetentionLimit / 60)
 
         cursorStaleExpiryTask = Task { [weak self] in
             do {
@@ -554,7 +581,7 @@ final class UsageStore: ObservableObject {
             else { return }
             self.clearCursorSnapshot()
             self.publishCursor(.unavailable(
-                errorMessage: "\(errorMessage) The last successful reading is older than 15 minutes."
+                errorMessage: "\(errorMessage) The last successful reading is older than \(retentionMinutes) minutes."
             ))
         }
     }

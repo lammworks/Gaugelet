@@ -11,6 +11,42 @@ final class UsageStoreTests: XCTestCase {
 
         XCTAssertEqual(store.state, .loading)
         XCTAssertNil(store.snapshot)
+        XCTAssertTrue(store.automaticBackgroundRefreshEnabled)
+    }
+
+    @MainActor
+    func testDemoDisablesAutomaticBackgroundRefresh() {
+        let defaults = makeDefaults()
+        let store = UsageStore(defaults: defaults, provider: ControlledUsageProvider())
+
+        store.sourcePreference = .demo
+        XCTAssertFalse(store.automaticBackgroundRefreshEnabled)
+
+        store.sourcePreference = .codexAppServer
+        XCTAssertTrue(store.automaticBackgroundRefreshEnabled)
+    }
+
+    @MainActor
+    func testUpcomingResetDateTracksLiveSnapshot() async {
+        let defaults = makeDefaults()
+        let provider = ControlledUsageProvider()
+        var currentTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = UsageStore(
+            defaults: defaults,
+            provider: provider,
+            now: { currentTime }
+        )
+        let reset = currentTime.addingTimeInterval(90)
+        let live = makeSnapshot(id: "live", remainingPercent: 40, resetDate: reset)
+
+        XCTAssertNil(store.upcomingResetDate)
+
+        store.refresh()
+        await provider.waitForRequestCount(1)
+        await provider.resolve(0, with: .success(live))
+        await waitForStoreUpdate()
+
+        XCTAssertEqual(store.upcomingResetDate, reset)
     }
 
     @MainActor
@@ -127,6 +163,7 @@ final class UsageStoreTests: XCTestCase {
             defaults: defaults,
             provider: provider,
             staleDataLifetime: 15 * 60,
+            staleDataGracePeriod: 5 * 60,
             now: { currentTime }
         )
 
@@ -135,7 +172,7 @@ final class UsageStoreTests: XCTestCase {
         await provider.resolve(0, with: .success(makeSnapshot(id: "live", remainingPercent: 73)))
         await waitForStoreUpdate()
 
-        currentTime.addTimeInterval(15 * 60 + 1)
+        currentTime.addTimeInterval(15 * 60 + 5 * 60 + 1)
         store.refresh()
         await provider.waitForRequestCount(2)
         await provider.resolve(1, with: .failure("extended outage"))
@@ -146,6 +183,43 @@ final class UsageStoreTests: XCTestCase {
         }
         XCTAssertTrue(message.contains("extended outage"))
         XCTAssertNil(store.snapshot)
+    }
+
+    @MainActor
+    func testFailedRefreshWithinGraceKeepsCachedReading() async {
+        let defaults = makeDefaults()
+        let provider = ControlledUsageProvider()
+        var currentTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let live = makeSnapshot(id: "live", remainingPercent: 73)
+        let store = UsageStore(
+            defaults: defaults,
+            provider: provider,
+            staleDataLifetime: 15 * 60,
+            staleDataGracePeriod: 5 * 60,
+            now: { currentTime }
+        )
+
+        store.refresh()
+        await provider.waitForRequestCount(1)
+        await provider.resolve(0, with: .success(live))
+        await waitForStoreUpdate()
+
+        // Low Power Mode polls at 15 minutes — without grace the cache would vanish here.
+        currentTime.addTimeInterval(15 * 60)
+        store.refresh()
+        await provider.waitForRequestCount(2)
+        await provider.resolve(1, with: .failure("timed out"))
+        await waitForStoreUpdate {
+            if case .stale = store.state { return true }
+            return false
+        }
+
+        guard case .stale(let snapshot, let message, _) = store.state else {
+            return XCTFail("Expected stale retention during grace, got \(store.state)")
+        }
+        XCTAssertEqual(snapshot, live)
+        XCTAssertTrue(message.contains("timed out"))
+        XCTAssertEqual(store.snapshot, live)
     }
 
     @MainActor
@@ -620,7 +694,11 @@ private func makeCursorReading(note: String) -> UsageSnapshot {
     return snapshot
 }
 
-private func makeSnapshot(id: String, remainingPercent: Int) -> UsageSnapshot {
+private func makeSnapshot(
+    id: String,
+    remainingPercent: Int,
+    resetDate: Date = Date(timeIntervalSince1970: 1_900_000_000)
+) -> UsageSnapshot {
     UsageSnapshot(
         planName: "ChatGPT Plus",
         limits: [
@@ -628,7 +706,7 @@ private func makeSnapshot(id: String, remainingPercent: Int) -> UsageSnapshot {
                 id: id,
                 name: "5-hour limit",
                 remainingPercent: remainingPercent,
-                resetDate: Date(timeIntervalSince1970: 1_900_000_000)
+                resetDate: resetDate
             )
         ],
         lastUpdated: Date(timeIntervalSince1970: 1_800_000_000 + Double(remainingPercent)),
