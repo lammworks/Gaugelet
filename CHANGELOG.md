@@ -4,6 +4,7 @@ All notable Gaugelet changes are documented here. Gaugelet follows [Semantic Ver
 
 ## Unreleased
 
+- Cursor plan usage no longer treats the browser dashboard’s CSRF `403 Invalid origin` as a rejected sign-in. Gaugelet falls through to `api2.cursor.sh` `GetCurrentPeriodUsage` so a valid desktop token can still load the Cursor row beside Grok.
 - Grok OIDC access tokens are refreshed with `refresh_token` against `auth.x.ai` when expired or rejected, with an atomic write-back of only the token fields in `~/.grok/auth.json` / `$GROK_HOME/auth.json`. UI cards distinguish missing login, soft-refreshable expiry, and full re-auth.
 - Grok refresh posts only to the pinned `https://auth.x.ai/oauth2/token` allowlist (tampered `oidc_issuer` values are ignored), keeps one-shot refresh on the Cursor-error Grok fallback path, and writes `auth.json` under an exclusive lock with restrictive temp-file permissions before token bytes are written.
 

@@ -591,6 +591,84 @@ final class CursorPlanTests: XCTestCase {
         ])
     }
 
+    func testPrimaryBrowserOriginBlockFallsBackToApi2() async throws {
+        let csrf = Data(#"{"error":"Invalid origin for state-changing request"}"#.utf8)
+        XCTAssertTrue(CursorPlanParser.isBrowserOriginBlock(csrf))
+        let blocked = CursorPlanParser.interpret(
+            statusCode: 403,
+            body: csrf,
+            now: Date(timeIntervalSince1970: 1_800_000_000),
+            source: .cursorPlan
+        )
+        guard case .retryFallback = blocked else {
+            return XCTFail("Expected a CSRF 403 to retry the api2 fallback, got \(blocked)")
+        }
+
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 403, body: csrf),
+            CursorPlanHTTPResponse(statusCode: 200, body: try periodJSON(
+                start: weeklyStart,
+                end: weeklyEnd,
+                total: 12,
+                auto: nil,
+                api: nil,
+                prepaidCents: nil
+            ))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: try makeCursorDatabase(token: "cursor-session-token"),
+                grokAuthURL: URL(fileURLWithPath: "/tmp/gaugelet-missing-grok-auth.json")
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+
+        XCTAssertTrue(snapshot.isSignedIn)
+        XCTAssertEqual(snapshot.source, .cursorPlan)
+        XCTAssertEqual(snapshot.limits.first?.remainingPercent, 88)
+        XCTAssertNil(snapshot.limits.first { $0.id == "cursor:session" })
+        XCTAssertNil(snapshot.cursorStatusTitle)
+        XCTAssertEqual(requested, [
+            CursorPlanParser.currentPeriodURL,
+            CursorPlanParser.fallbackPeriodURL
+        ])
+    }
+
+    func testPrimaryForbiddenWithoutOriginMessageStillFallsBack() async throws {
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 403, body: Data(#"{"error":"forbidden"}"#.utf8)),
+            CursorPlanHTTPResponse(statusCode: 200, body: try periodJSON(
+                start: weeklyStart,
+                end: weeklyEnd,
+                total: 20,
+                auto: nil,
+                api: nil,
+                prepaidCents: nil
+            ))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: try makeCursorDatabase(token: "cursor-session-token"),
+                grokAuthURL: URL(fileURLWithPath: "/tmp/gaugelet-missing-grok-auth.json")
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+
+        XCTAssertEqual(snapshot.limits.first?.remainingPercent, 80)
+        XCTAssertEqual(requested, [
+            CursorPlanParser.currentPeriodURL,
+            CursorPlanParser.fallbackPeriodURL
+        ])
+    }
+
     func testRejectedCursorSessionShowsGrokWhenThatSignInWorks() async throws {
         let transport = SequenceTransport(responses: [
             CursorPlanHTTPResponse(statusCode: 401, body: Data()),
