@@ -11,6 +11,42 @@ final class UsageStoreTests: XCTestCase {
 
         XCTAssertEqual(store.state, .loading)
         XCTAssertNil(store.snapshot)
+        XCTAssertTrue(store.automaticBackgroundRefreshEnabled)
+    }
+
+    @MainActor
+    func testDemoDisablesAutomaticBackgroundRefresh() {
+        let defaults = makeDefaults()
+        let store = UsageStore(defaults: defaults, provider: ControlledUsageProvider())
+
+        store.sourcePreference = .demo
+        XCTAssertFalse(store.automaticBackgroundRefreshEnabled)
+
+        store.sourcePreference = .codexAppServer
+        XCTAssertTrue(store.automaticBackgroundRefreshEnabled)
+    }
+
+    @MainActor
+    func testUpcomingResetDateTracksLiveSnapshot() async {
+        let defaults = makeDefaults()
+        let provider = ControlledUsageProvider()
+        var currentTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = UsageStore(
+            defaults: defaults,
+            provider: provider,
+            now: { currentTime }
+        )
+        let reset = currentTime.addingTimeInterval(90)
+        let live = makeSnapshot(id: "live", remainingPercent: 40, resetDate: reset)
+
+        XCTAssertNil(store.upcomingResetDate)
+
+        store.refresh()
+        await provider.waitForRequestCount(1)
+        await provider.resolve(0, with: .success(live))
+        await waitForStoreUpdate()
+
+        XCTAssertEqual(store.upcomingResetDate, reset)
     }
 
     @MainActor
@@ -658,7 +694,11 @@ private func makeCursorReading(note: String) -> UsageSnapshot {
     return snapshot
 }
 
-private func makeSnapshot(id: String, remainingPercent: Int) -> UsageSnapshot {
+private func makeSnapshot(
+    id: String,
+    remainingPercent: Int,
+    resetDate: Date = Date(timeIntervalSince1970: 1_900_000_000)
+) -> UsageSnapshot {
     UsageSnapshot(
         planName: "ChatGPT Plus",
         limits: [
@@ -666,7 +706,7 @@ private func makeSnapshot(id: String, remainingPercent: Int) -> UsageSnapshot {
                 id: id,
                 name: "5-hour limit",
                 remainingPercent: remainingPercent,
-                resetDate: Date(timeIntervalSince1970: 1_900_000_000)
+                resetDate: resetDate
             )
         ],
         lastUpdated: Date(timeIntervalSince1970: 1_800_000_000 + Double(remainingPercent)),

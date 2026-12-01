@@ -35,6 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         store.onStatusPresentationChange = { [weak self] in
             self?.updateStatusItem()
+            // Snapshot publishes (including the first live fetch) can introduce an
+            // upcoming reset; Demo disables automatic refresh entirely.
+            self?.scheduleRefreshTimer()
         }
         store.onNotificationPreferenceChanged = { [weak self] enabled in
             self?.notificationPreferenceChanged(enabled)
@@ -178,6 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
+        refreshTimer = nil
+        // Demo (and any non-live source) never advances lastRefreshAttempt via
+        // refreshIfDue, so a deadline-based wake would spin at minimumWakeDelay.
+        guard store.automaticBackgroundRefreshEnabled else { return }
+
         let delay = energyPolicy.delayUntilNextWake(
             lastAttempt: store.lastRefreshAttemptDate,
             upcomingReset: store.upcomingResetDate

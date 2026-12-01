@@ -119,6 +119,11 @@ final class UsageStore: ObservableObject {
             .min()
     }
 
+    /// Idle background refresh only runs against the live Codex provider.
+    var automaticBackgroundRefreshEnabled: Bool {
+        sourcePreference == .codexAppServer
+    }
+
     var menuBarLimit: UsageLimit? {
         if pinnedLimitID.hasPrefix("cursor:") {
             return cursorState.snapshot?.limits.first { $0.id == pinnedLimitID }
