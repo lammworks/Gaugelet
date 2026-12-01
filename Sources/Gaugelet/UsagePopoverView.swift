@@ -593,7 +593,8 @@ private struct UsageDashboard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .lineLimit(8)
 
-            if let panel = snapshot.grokPanel, case .login(let reason, let pathLabel) = panel {
+            if let panel = snapshot.grokPanel, panel.indicatesSignedOut,
+               let reason = panel.reason, let pathLabel = panel.pathLabel {
                 if snapshot.source == .cursorPlan {
                     Button("Open Cursor") {
                         store.open(.cursorDashboard)
@@ -603,7 +604,7 @@ private struct UsageDashboard: View {
                     .controlSize(.regular)
                     .padding(.top, 16)
                 }
-                grokLoginCard(reason: reason, pathLabel: pathLabel)
+                grokLoginCard(panel: panel, reason: reason, pathLabel: pathLabel)
                     .padding(.horizontal, 8)
                     .padding(.top, 12)
             } else if snapshot.source != .demo {
@@ -707,8 +708,10 @@ private struct UsageDashboard: View {
     @ViewBuilder
     private func grokPanel(_ panel: GrokPanel) -> some View {
         switch panel {
-        case .login(let reason, let pathLabel):
-            grokLoginCard(reason: reason, pathLabel: pathLabel)
+        case .missingLogin(let reason, let pathLabel),
+             .expiredRefreshable(let reason, let pathLabel),
+             .reauthRequired(let reason, let pathLabel):
+            grokLoginCard(panel: panel, reason: reason, pathLabel: pathLabel)
         case .status(let message):
             Text(message)
                 .font(.system(size: 10.5))
@@ -717,25 +720,25 @@ private struct UsageDashboard: View {
         }
     }
 
-    private func grokLoginCard(reason: String, pathLabel: String) -> some View {
+    private func grokLoginCard(panel: GrokPanel, reason: String, pathLabel: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Run this in Terminal")
+            Text(grokPanelTitle(panel))
                 .font(.system(size: 11, weight: .semibold))
             Text(reason)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(GrokPanel.command)
+            Text(panel.command)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-            Text("Gaugelet reads \(pathLabel) afterward. It does not refresh tokens.")
+            Text(grokPanelFooter(panel, pathLabel: pathLabel))
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button("Copy command") { copyGrokLoginCommand() }
+                Button("Copy command") { copyGrokCommand(panel.command) }
                 Button("Open Terminal") { openTerminal() }
                 Button("Retry") { store.refreshPresented() }
             }
@@ -743,6 +746,32 @@ private struct UsageDashboard: View {
         }
         .padding(8)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func grokPanelTitle(_ panel: GrokPanel) -> String {
+        switch panel {
+        case .missingLogin:
+            "Run this in Terminal"
+        case .expiredRefreshable:
+            "Refresh the Grok session"
+        case .reauthRequired:
+            "Sign in to Grok again"
+        case .status:
+            "Grok"
+        }
+    }
+
+    private func grokPanelFooter(_ panel: GrokPanel, pathLabel: String) -> String {
+        switch panel {
+        case .missingLogin:
+            "Gaugelet reads \(pathLabel) after `grok login`. Opening grok.com does not update that file."
+        case .expiredRefreshable:
+            "Gaugelet refreshes OIDC tokens in \(pathLabel) when it can. Running `grok` once also renews the session."
+        case .reauthRequired:
+            "Refresh was rejected. Run `grok login`, then Retry. Gaugelet updates only token fields in \(pathLabel)."
+        case .status:
+            "Gaugelet reads \(pathLabel)."
+        }
     }
 
     private func grokPoolShares(_ snapshot: UsageSnapshot) -> some View {
@@ -777,10 +806,10 @@ private struct UsageDashboard: View {
         }
     }
 
-    private func copyGrokLoginCommand() {
+    private func copyGrokCommand(_ command: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(GrokPanel.command, forType: .string)
+        pasteboard.setString(command, forType: .string)
     }
 
     private func openTerminal() {

@@ -53,10 +53,56 @@ enum UsageBillingShape: Equatable, Sendable {
 }
 
 enum GrokPanel: Equatable, Sendable {
-    case login(reason: String, pathLabel: String)
+    /// No Grok CLI sign-in file / usable credentials.
+    case missingLogin(reason: String, pathLabel: String)
+    /// Access token expired and a soft refresh (`grok` / OIDC refresh) is still the right next step.
+    case expiredRefreshable(reason: String, pathLabel: String)
+    /// Refresh was rejected or impossible; full interactive login is required.
+    case reauthRequired(reason: String, pathLabel: String)
     case status(String)
 
-    static let command = "grok login"
+    static let loginCommand = "grok login"
+    static let softRefreshCommand = "grok"
+
+    var command: String {
+        switch self {
+        case .expiredRefreshable:
+            Self.softRefreshCommand
+        case .missingLogin, .reauthRequired, .status:
+            Self.loginCommand
+        }
+    }
+
+    var indicatesSignedOut: Bool {
+        switch self {
+        case .missingLogin, .expiredRefreshable, .reauthRequired:
+            true
+        case .status:
+            false
+        }
+    }
+
+    var pathLabel: String? {
+        switch self {
+        case .missingLogin(_, let pathLabel),
+             .expiredRefreshable(_, let pathLabel),
+             .reauthRequired(_, let pathLabel):
+            pathLabel
+        case .status:
+            nil
+        }
+    }
+
+    var reason: String? {
+        switch self {
+        case .missingLogin(let reason, _),
+             .expiredRefreshable(let reason, _),
+             .reauthRequired(let reason, _):
+            reason
+        case .status:
+            nil
+        }
+    }
 }
 
 struct GrokProductShare: Identifiable, Equatable, Sendable {
@@ -306,6 +352,12 @@ struct UsageSnapshot: Equatable, Sendable {
             return "This preview contains demo data only. No account information is being read."
         }
         if source == .grokPlan {
+            if case .expiredRefreshable = grokPanel {
+                return "The Grok access token expired. Gaugelet refreshes it when a refresh_token is present; otherwise run `grok` once or `grok login`. Opening grok.com does not update Gaugelet."
+            }
+            if case .reauthRequired = grokPanel {
+                return "The Grok session could not be refreshed. Run `grok login` in Terminal. Opening grok.com does not update Gaugelet."
+            }
             return "The sign-in command is grok login. Opening grok.com does not update Gaugelet."
         }
         if let cursorStatusHint, plan == .cursor {

@@ -41,7 +41,10 @@ enum CursorPlanError: LocalizedError, Equatable, Sendable {
 
 enum GrokCredential: Equatable, Sendable {
     case missing
-    case token(String, userID: String?)
+    /// Fresh access token ready for billing. `material` is present for nested OIDC entries so a 401 can force one refresh.
+    case token(String, userID: String?, material: GrokOIDCMaterial?)
+    /// Access token missing or past skew, but a refresh_token (and usually client id) may still renew it.
+    case refreshable(GrokOIDCMaterial)
     case unusable(message: String)
 }
 
@@ -72,6 +75,8 @@ struct CursorPlanHTTPResponse: Equatable, Sendable {
 protocol CursorPlanTransport: Sendable {
     func post(url: URL, bearerToken: String, extraHeaders: [String: String], body: Data) async throws -> CursorPlanHTTPResponse
     func get(url: URL, bearerToken: String, extraHeaders: [String: String]) async throws -> CursorPlanHTTPResponse
+    /// OIDC token endpoint: form body, no bearer. Used only for Grok CLI refresh.
+    func postForm(url: URL, fields: [String: String]) async throws -> CursorPlanHTTPResponse
 }
 
 struct CursorCredentialLocator: Sendable {
@@ -205,9 +210,9 @@ struct CursorCredentialLocator: Sendable {
 
     func grokAccessToken(now: Date = Date()) throws -> String? {
         switch try grokCredential(now: now) {
-        case .missing, .unusable:
+        case .missing, .unusable, .refreshable:
             return nil
-        case .token(let token, _):
+        case .token(let token, _, _):
             return token
         }
     }
@@ -464,10 +469,29 @@ struct URLSessionCursorPlanTransport: CursorPlanTransport {
         try await send(url: url, method: "GET", bearerToken: bearerToken, extraHeaders: extraHeaders, body: nil)
     }
 
+    func postForm(url: URL, fields: [String: String]) async throws -> CursorPlanHTTPResponse {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?")
+        let body = fields
+            .map { key, value in
+                let encodedKey = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+                let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "\(encodedKey)=\(encodedValue)"
+            }
+            .joined(separator: "&")
+        return try await send(
+            url: url,
+            method: "POST",
+            bearerToken: nil,
+            extraHeaders: ["Content-Type": "application/x-www-form-urlencoded"],
+            body: Data(body.utf8)
+        )
+    }
+
     private func send(
         url: URL,
         method: String,
-        bearerToken: String,
+        bearerToken: String?,
         extraHeaders: [String: String],
         body: Data?
     ) async throws -> CursorPlanHTTPResponse {
@@ -476,13 +500,15 @@ struct URLSessionCursorPlanTransport: CursorPlanTransport {
         request.httpBody = body
         request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        if let bearerToken {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("Gaugelet", forHTTPHeaderField: "User-Agent")
         for (field, value) in extraHeaders {
             request.setValue(value, forHTTPHeaderField: field)
         }
         do {
-        let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw CursorPlanError.invalidResponse }
             guard data.count <= CursorPlanParser.maximumResponseBytes else { throw CursorPlanError.responseTooLarge }
             return CursorPlanHTTPResponse(statusCode: http.statusCode, body: data)
@@ -603,22 +629,43 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         // A timeout or unsupported payload stays a thrown failure when Grok
         // cannot stand in, so the last good reading can remain stale.
         if let cursorFailure {
-            if case .token(let token, let userID) = grok,
-               let cursorProblem,
-               let grokSnapshot = try? await fetchGrok(token: token, userID: userID, now: currentTime),
-               grokSnapshot.isSignedIn
-            {
-                return identified(
-                    CursorPlanParser.withCursorStatus(grokSnapshot, title: cursorProblem.title, hint: cursorProblem.hint),
-                    tokens: [token]
-                )
+            switch await resolveGrokAccess(grok) {
+            case .ready(let token, let userID, _):
+                if let cursorProblem,
+                   let grokSnapshot = try? await fetchGrok(
+                    token: token,
+                    userID: userID,
+                    material: nil,
+                    forceRefreshOnUnauthorized: false,
+                    now: currentTime
+                   ),
+                   grokSnapshot.isSignedIn
+                {
+                    return identified(
+                        CursorPlanParser.withCursorStatus(
+                            grokSnapshot,
+                            title: cursorProblem.title,
+                            hint: cursorProblem.hint
+                        ),
+                        tokens: [token]
+                    )
+                }
+            case .panel, .unavailable:
+                break
             }
             throw cursorFailure
         }
 
-        if case .token(let token, let userID) = grok {
+        switch await resolveGrokAccess(grok) {
+        case .ready(let token, let userID, let material):
             do {
-                let grokSnapshot = try await fetchGrok(token: token, userID: userID, now: currentTime)
+                let grokSnapshot = try await fetchGrok(
+                    token: token,
+                    userID: userID,
+                    material: material,
+                    forceRefreshOnUnauthorized: true,
+                    now: currentTime
+                )
                 if grokSnapshot.isSignedIn {
                     let reading = cursorProblem.map {
                         CursorPlanParser.withCursorStatus(grokSnapshot, title: $0.title, hint: $0.hint)
@@ -642,44 +689,59 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
                 }
                 throw error
             }
-        }
-
-        if let cursorSnapshot {
-            return CursorPlanParser.withGrokPanel(cursorSnapshot, grokLoginPanel(grok))
-        }
-
-        if let cursorProblem, cursorProblem.title != "Not signed in" {
-            return CursorPlanParser.withCursorStatus(
-                CursorPlanParser.withGrokPanel(
-                    CursorPlanParser.signedOutSnapshot(
-                        now: currentTime,
-                        source: .cursorPlan,
-                        detail: cursorProblem.hint
+        case .panel(let panel):
+            if let cursorSnapshot {
+                return CursorPlanParser.withGrokPanel(cursorSnapshot, panel)
+            }
+            if let cursorProblem, cursorProblem.title != "Not signed in" {
+                return CursorPlanParser.withCursorStatus(
+                    CursorPlanParser.withGrokPanel(
+                        CursorPlanParser.signedOutSnapshot(
+                            now: currentTime,
+                            source: .cursorPlan,
+                            detail: cursorProblem.hint
+                        ),
+                        panel
                     ),
-                    grokLoginPanel(grok)
+                    title: cursorProblem.title,
+                    hint: cursorProblem.hint
+                )
+            }
+            return CursorPlanParser.withGrokPanel(
+                CursorPlanParser.signedOutSnapshot(
+                    now: currentTime,
+                    source: .grokPlan,
+                    detail: panel.reason ?? "Run `grok login` in Terminal."
                 ),
-                title: cursorProblem.title,
-                hint: cursorProblem.hint
+                panel
             )
+        case .unavailable(let message):
+            if let cursorSnapshot {
+                return identified(
+                    CursorPlanParser.withGrokPanel(
+                        CursorPlanParser.withNotice(cursorSnapshot, notice: message),
+                        .status(message)
+                    ),
+                    tokens: cursorToken.map { [$0] } ?? []
+                )
+            }
+            throw CursorPlanError.grokResponse(message)
         }
-
-        return CursorPlanParser.withGrokPanel(
-            CursorPlanParser.signedOutSnapshot(
-                now: currentTime,
-                source: .grokPlan,
-                detail: "Run `grok login` in Terminal. Gaugelet does not refresh tokens."
-            ),
-            grokLoginPanel(grok) ?? missingGrokLogin()
-        )
     }
 
     private var grokPathLabel: String {
         CursorCredentialLocator.grokPathLabel(for: locator.grokAuthURL)
     }
 
+    private enum GrokAccessResolution: Sendable {
+        case ready(token: String, userID: String?, material: GrokOIDCMaterial?)
+        case panel(GrokPanel)
+        case unavailable(String)
+    }
+
     private func missingGrokLogin() -> GrokPanel {
         let path = grokPathLabel
-        return .login(
+        return .missingLogin(
             reason: "No Grok sign-in was found in \(path). Run `grok login`, then refresh. Gaugelet does not read the keychain.",
             pathLabel: path
         )
@@ -687,20 +749,106 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
 
     private func rejectedGrokLogin() -> GrokPanel {
         let path = grokPathLabel
-        return .login(
-            reason: "The Grok sign-in in \(path) was rejected. Run `grok login`, then refresh. Gaugelet does not refresh tokens.",
+        return .reauthRequired(
+            reason: "The Grok sign-in in \(path) was rejected after refresh. Run `grok login`, then refresh.",
             pathLabel: path
         )
+    }
+
+    private func expiredRefreshablePanel(_ material: GrokOIDCMaterial, detail: String) -> GrokPanel {
+        .expiredRefreshable(
+            reason: detail,
+            pathLabel: grokPathLabel
+        )
+    }
+
+    private func reauthPanel(message: String) -> GrokPanel {
+        .reauthRequired(reason: message, pathLabel: grokPathLabel)
     }
 
     private func grokLoginPanel(_ credential: GrokCredential) -> GrokPanel? {
         switch credential {
         case .missing:
             return missingGrokLogin()
-        case .token:
+        case .token, .refreshable:
             return nil
         case .unusable(let message):
-            return .login(reason: message, pathLabel: grokPathLabel)
+            if message.localizedCaseInsensitiveContains("expires_at") {
+                return .reauthRequired(reason: message, pathLabel: grokPathLabel)
+            }
+            return .missingLogin(reason: message, pathLabel: grokPathLabel)
+        }
+    }
+
+    private func resolveGrokAccess(_ credential: GrokCredential) async -> GrokAccessResolution {
+        switch credential {
+        case .missing:
+            return .panel(missingGrokLogin())
+        case .unusable(let message):
+            return .panel(grokLoginPanel(.unusable(message: message)) ?? missingGrokLogin())
+        case .token(let token, let userID, let material):
+            return .ready(token: token, userID: userID, material: material)
+        case .refreshable(let material):
+            return await refreshGrokAccess(material, alreadyRefreshed: false)
+        }
+    }
+
+    private func refreshGrokAccess(
+        _ material: GrokOIDCMaterial,
+        alreadyRefreshed: Bool
+    ) async -> GrokAccessResolution {
+        guard material.canRefresh else {
+            if !(material.refreshToken ?? "").isEmpty {
+                return .panel(expiredRefreshablePanel(
+                    material,
+                    detail: "Grok access token in \(grokPathLabel) expired. Run `grok` once to refresh, or `grok login` if that fails."
+                ))
+            }
+            return .panel(reauthPanel(
+                message: "Grok access token in \(grokPathLabel) expired and no refresh_token is available. Run `grok login`, then refresh."
+            ))
+        }
+        if alreadyRefreshed {
+            return .panel(rejectedGrokLogin())
+        }
+        do {
+            let tokens = try await GrokOIDCRefresh.refresh(material: material, transport: transport)
+            do {
+                try GrokOIDCRefresh.persist(
+                    at: locator.grokAuthURL,
+                    scopeKey: material.scopeKey,
+                    tokens: tokens
+                )
+            } catch {
+                return .panel(expiredRefreshablePanel(
+                    material,
+                    detail: "Grok refreshed the sign-in, but \(grokPathLabel) could not be updated. Run `grok` once, then refresh."
+                ))
+            }
+            var updated = material
+            updated.accessToken = tokens.accessToken
+            updated.refreshToken = tokens.refreshToken
+            updated.expiresAt = tokens.expiresAt
+            return .ready(token: tokens.accessToken, userID: material.userID, material: updated)
+        } catch let error as GrokOIDCRefreshError {
+            if error.requiresFullLogin {
+                return .panel(reauthPanel(
+                    message: error.errorDescription
+                        ?? "Grok session expired. Run `grok login` to re-authenticate."
+                ))
+            }
+            return .panel(expiredRefreshablePanel(
+                material,
+                detail: (error.errorDescription ?? "Grok token refresh failed.")
+                    + " Run `grok` once to refresh, or `grok login` if that fails."
+            ))
+        } catch is CancellationError {
+            return .unavailable("Grok token refresh was cancelled.")
+        } catch {
+            return .panel(expiredRefreshablePanel(
+                material,
+                detail: "Grok token refresh failed. Run `grok` once to refresh, or `grok login` if that fails."
+            ))
         }
     }
 
@@ -710,20 +858,29 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         cursorToken: String?,
         now: Date
     ) async -> UsageSnapshot {
-        switch credential {
-        case .missing:
+        switch await resolveGrokAccess(credential) {
+        case .panel(let panel):
             return identified(
-                CursorPlanParser.withGrokPanel(cursorSnapshot, missingGrokLogin()),
+                CursorPlanParser.withGrokPanel(cursorSnapshot, panel),
                 tokens: cursorToken.map { [$0] } ?? []
             )
-        case .unusable(let message):
+        case .unavailable(let message):
             return identified(
-                CursorPlanParser.withGrokPanel(cursorSnapshot, grokLoginPanel(.unusable(message: message))),
+                CursorPlanParser.withGrokPanel(
+                    CursorPlanParser.withNotice(cursorSnapshot, notice: message),
+                    .status(message)
+                ),
                 tokens: cursorToken.map { [$0] } ?? []
             )
-        case .token(let token, let userID):
+        case .ready(let token, let userID, let material):
             do {
-                let grokSnapshot = try await fetchGrok(token: token, userID: userID, now: now)
+                let grokSnapshot = try await fetchGrok(
+                    token: token,
+                    userID: userID,
+                    material: material,
+                    forceRefreshOnUnauthorized: true,
+                    now: now
+                )
                 guard grokSnapshot.isSignedIn else {
                     return identified(
                         CursorPlanParser.withGrokPanel(cursorSnapshot, rejectedGrokLogin()),
@@ -799,7 +956,13 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         )
     }
 
-    private func fetchGrok(token: String, userID: String?, now: Date) async throws -> UsageSnapshot {
+    private func fetchGrok(
+        token: String,
+        userID: String?,
+        material: GrokOIDCMaterial?,
+        forceRefreshOnUnauthorized: Bool,
+        now: Date
+    ) async throws -> UsageSnapshot {
         var headers = ["X-XAI-Token-Auth": "xai-grok-cli"]
         if let userID {
             headers["x-userid"] = userID
@@ -810,7 +973,26 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
             extraHeaders: headers
         )
         switch CursorPlanParser.interpretGrok(statusCode: response.statusCode, body: response.body, now: now) {
-        case .snapshot(let snapshot), .signedOut(let snapshot):
+        case .snapshot(let snapshot):
+            return snapshot
+        case .signedOut(let snapshot):
+            if forceRefreshOnUnauthorized,
+               let material,
+               material.canRefresh
+            {
+                switch await refreshGrokAccess(material, alreadyRefreshed: false) {
+                case .ready(let freshToken, let freshUserID, let freshMaterial):
+                    return try await fetchGrok(
+                        token: freshToken,
+                        userID: freshUserID,
+                        material: freshMaterial,
+                        forceRefreshOnUnauthorized: false,
+                        now: now
+                    )
+                case .panel, .unavailable:
+                    return snapshot
+                }
+            }
             return snapshot
         case .retryFallback:
             throw CursorPlanError.grokResponse(CursorPlanParser.grokHTTPMessage(statusCode: response.statusCode))
@@ -900,7 +1082,7 @@ enum CursorPlanParser {
             return .signedOut(signedOutSnapshot(
                 now: now,
                 source: .grokPlan,
-                detail: "Grok rejected the saved sign-in in ~/.grok/auth.json. Run `grok login`, then refresh. Gaugelet does not refresh tokens."
+                detail: "Grok rejected the saved sign-in in ~/.grok/auth.json. Gaugelet refreshes OIDC tokens when possible; run `grok login` if refresh fails."
             ))
         }
         guard (200..<300).contains(statusCode) else {
@@ -1128,49 +1310,99 @@ enum CursorPlanParser {
     static func grokCredential(in json: [String: Any], now: Date, pathLabel: String) -> GrokCredential {
         let candidates = nestedGrokCandidates(json)
         var sawAPIKey = candidates.contains { $0.rank == 3 }
+        var expiredRefreshable: GrokOIDCMaterial?
         for candidate in candidates where candidate.rank < 3 {
             if isWebLogin(candidate.entry) { continue }
             if tokenIsAPIKey(candidate.entry) {
                 sawAPIKey = true
                 continue
             }
-            if isExpired(candidate.entry, now: now) {
+            let material = oidcMaterial(scopeKey: candidate.scope, entry: candidate.entry)
+            let expired = GrokOIDCRefresh.isAccessExpired(material.expiresAt, now: now)
+            if expired {
                 if candidate.rank == 0 {
-                    return .unusable(message: grokAuthMessage(
-                        pathLabel,
-                        problem: "expires_at is in the past. Gaugelet does not refresh tokens",
-                        json: json
-                    ))
+                    if material.canRefresh || !(material.refreshToken ?? "").isEmpty {
+                        expiredRefreshable = material
+                    } else {
+                        return .unusable(message: grokAuthMessage(
+                            pathLabel,
+                            problem: "expires_at is in the past and no refresh_token is available",
+                            json: json,
+                            nextStep: .reauth
+                        ))
+                    }
                 }
                 continue
             }
             if let token = entryToken(candidate.entry) {
-                return .token(token, userID: safeUserID(candidate.entry["user_id"] ?? candidate.entry["userId"]))
+                return .token(token, userID: material.userID, material: material)
             }
+            if material.canRefresh {
+                return .refreshable(material)
+            }
+        }
+        if let expiredRefreshable {
+            return .refreshable(expiredRefreshable)
         }
         if sawAPIKey, flatToken(json) == nil {
             return .unusable(message: grokAuthMessage(
                 pathLabel,
                 problem: "only an xAI API key was found (xai::api_key, or a key that starts with xai-). Plan usage needs the sign-in from `grok login`",
-                json: json
+                json: json,
+                nextStep: .login
             ))
         }
         if let token = flatToken(json) {
-            return .token(token, userID: safeUserID(json["user_id"] ?? json["userId"]))
+            return .token(token, userID: safeUserID(json["user_id"] ?? json["userId"]), material: nil)
         }
         return .unusable(message: grokAuthMessage(
             pathLabel,
             problem: "no access token was found. Expected `key` under an https://auth.x.ai entry, or a top-level access_token. Gaugelet does not read the macOS keychain",
-            json: json
+            json: json,
+            nextStep: .login
         ))
     }
 
-    static func grokAuthMessage(_ pathLabel: String, problem: String, json: [String: Any]? = nil) -> String {
+    private static func oidcMaterial(scopeKey: String, entry: [String: Any]) -> GrokOIDCMaterial {
+        let issuer = (entry["oidc_issuer"] as? String)
+            ?? (scopeKey.hasPrefix("https://auth.x.ai") ? GrokOIDCRefresh.defaultIssuer : nil)
+        let refresh = (entry["refresh_token"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return GrokOIDCMaterial(
+            accessToken: entryToken(entry),
+            userID: safeUserID(entry["user_id"] ?? entry["userId"]),
+            refreshToken: (refresh?.isEmpty == false) ? refresh : nil,
+            clientID: GrokOIDCRefresh.clientID(from: entry, scopeKey: scopeKey),
+            tokenEndpoint: GrokOIDCRefresh.tokenEndpoint(issuer: issuer),
+            scopeKey: scopeKey,
+            expiresAt: parseDate(entry["expires_at"]) ?? parseDate(entry["expiresAt"])
+        )
+    }
+
+    enum GrokAuthNextStep {
+        case login
+        case softRefresh
+        case reauth
+    }
+
+    static func grokAuthMessage(
+        _ pathLabel: String,
+        problem: String,
+        json: [String: Any]? = nil,
+        nextStep: GrokAuthNextStep = .login
+    ) -> String {
         var message = "Grok sign-in in \(pathLabel): \(problem)."
         if let json {
             message += " Keys present: \(grokKeySummary(json))."
         }
-        message += " Run `grok login`, then refresh. Gaugelet does not read the keychain."
+        switch nextStep {
+        case .login:
+            message += " Run `grok login`, then refresh. Gaugelet does not read the keychain."
+        case .softRefresh:
+            message += " Run `grok` once to refresh, or `grok login` if that fails."
+        case .reauth:
+            message += " Run `grok login`, then refresh."
+        }
         if message.count > 420 {
             return String(message.prefix(417)) + "..."
         }
@@ -1484,12 +1716,6 @@ enum CursorPlanParser {
     private static func tokenIsAPIKey(_ entry: [String: Any]) -> Bool {
         guard let token = entryToken(entry) else { return false }
         return token.hasPrefix("xai-")
-    }
-
-    private static func isExpired(_ entry: [String: Any], now: Date) -> Bool {
-        guard entry["expires_at"] != nil || entry["expiresAt"] != nil else { return false }
-        guard let date = parseDate(entry["expires_at"]) ?? parseDate(entry["expiresAt"]) else { return false }
-        return date <= now
     }
 
     private static func entryToken(_ entry: [String: Any]) -> String? {

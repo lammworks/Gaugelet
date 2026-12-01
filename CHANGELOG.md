@@ -2,6 +2,10 @@
 
 All notable Gaugelet changes are documented here. Gaugelet follows [Semantic Versioning](https://semver.org/) beginning with 1.0.0; the integer bundle build increments independently.
 
+## Unreleased
+
+- Grok OIDC access tokens are refreshed with `refresh_token` against `auth.x.ai` when expired or rejected, with an atomic write-back of only the token fields in `~/.grok/auth.json` / `$GROK_HOME/auth.json`. UI cards distinguish missing login, soft-refreshable expiry, and full re-auth.
+
 ## [1.2.0-beta.1] - 2026-11-19
 
 Build `5` — Beta release: Grok and Cursor plan usage.
