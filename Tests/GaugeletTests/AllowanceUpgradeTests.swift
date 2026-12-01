@@ -9,10 +9,11 @@ final class AllowanceUpgradeTests: XCTestCase {
         _ values: [(String, Int)],
         account: String? = "account-a",
         source: UsageSource = .codexAppServer,
-        plan: UsagePlan = .chatgpt
+        plan: UsagePlan = .chatgpt,
+        resetOffset: TimeInterval = 60
     ) -> UsageSnapshot {
         var snapshot = UsageSnapshot(planName: "ChatGPT Pro", limits: values.map {
-            UsageLimit(id: $0.0, name: $0.0, remainingPercent: $0.1, resetDate: now.addingTimeInterval(60),
+            UsageLimit(id: $0.0, name: $0.0, remainingPercent: $0.1, resetDate: now.addingTimeInterval(resetOffset),
                        bucketID: $0.0.hasPrefix("codex-") ? "codex" : "spark", windowDurationMins: 300)
         }, lastUpdated: now, isSignedIn: true, note: "", source: source, sourceDetail: "Test")
         snapshot.accountID = account
@@ -143,9 +144,10 @@ final class AllowanceUpgradeTests: XCTestCase {
         XCTAssertEqual(empty.days, [])
     }
 
-    @MainActor func testAutomaticRefreshCoalescesAndRefreshesAtReset() async throws {
+    @MainActor func testAutomaticRefreshCoalescesAndRefreshesAtCadence() async throws {
         var time = now
-        let provider = UpgradeTestProvider(value: snapshot([("codex-primary", 50)]))
+        // Keep reset far away so cadence assertions are not coupled to reset wakes.
+        let provider = UpgradeTestProvider(value: snapshot([("codex-primary", 50)], resetOffset: 24 * 60 * 60))
         let defaults = defaults()
         let store = UsageStore(defaults: defaults, provider: provider, now: { time })
         store.refreshIfNeeded()
@@ -170,6 +172,28 @@ final class AllowanceUpgradeTests: XCTestCase {
         try await settled(store)
         count = await provider.calls
         XCTAssertEqual(count, 3)
+        store.cancelRefresh()
+    }
+
+    @MainActor func testAutomaticRefreshFiresWhenResetIsDue() async throws {
+        var time = now
+        let provider = UpgradeTestProvider(value: snapshot([("codex-primary", 50)], resetOffset: 60))
+        let store = UsageStore(defaults: defaults(), provider: provider, now: { time })
+        store.refreshIfNeeded()
+        try await settled(store)
+        var count = await provider.calls
+        XCTAssertEqual(count, 1)
+
+        time.addTimeInterval(30)
+        store.refreshIfDue(minimumInterval: 10 * 60)
+        count = await provider.calls
+        XCTAssertEqual(count, 1)
+
+        time.addTimeInterval(30)
+        store.refreshIfDue(minimumInterval: 10 * 60)
+        try await settled(store)
+        count = await provider.calls
+        XCTAssertEqual(count, 2)
         store.cancelRefresh()
     }
 

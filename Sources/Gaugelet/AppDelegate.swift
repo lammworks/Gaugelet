@@ -166,9 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func applyEnergyPolicy(_ policy: GaugeletEnergyPolicy) {
-        let shouldReschedule = refreshTimer == nil
-            || policy.timerInterval != energyPolicy.timerInterval
-            || policy.timerTolerance != energyPolicy.timerTolerance
+        let shouldReschedule = refreshTimer == nil || policy != energyPolicy
         energyPolicy = policy
         if shouldReschedule {
             scheduleRefreshTimer()
@@ -180,14 +178,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
+        let delay = energyPolicy.delayUntilNextWake(
+            lastAttempt: store.lastRefreshAttemptDate,
+            upcomingReset: store.upcomingResetDate
+        )
         let timer = Timer(
-            timeInterval: energyPolicy.timerInterval,
+            timeInterval: delay,
             target: self,
             selector: #selector(refreshUsage),
             userInfo: nil,
-            repeats: true
+            repeats: false
         )
-        timer.tolerance = energyPolicy.timerTolerance
+        timer.tolerance = min(energyPolicy.timerTolerance, max(delay * 0.2, 0))
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
     }
@@ -236,11 +238,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Provider publish paths already call updateStatusItem via onStatusPresentationChange.
         // Do not touch the status item here when readings are unchanged.
         store.refreshIfDue(minimumInterval: energyPolicy.backgroundRefreshInterval)
+        scheduleRefreshTimer()
     }
 
     @objc private func didWake() {
         applyEnergyPolicy(PowerSourceMonitor.currentPolicy())
         store.refreshIfNeeded(maximumAge: 0)
+        scheduleRefreshTimer()
     }
 
     @objc
