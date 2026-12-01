@@ -44,7 +44,7 @@ Gaugelet displays what the local Codex App Server returns. Missing windows remai
 
 ## Cursor or Grok usage does not appear
 
-Cursor plan usage is off until you enable it on the Cursor tab or in Settings. Grok credits need a Grok CLI sign-in. In Terminal, run `grok login`. That writes `~/.grok/auth.json`. Opening grok.com does not. Gaugelet does not refresh the token. The weekly number is one shared plan; Cursor, Grok Bot, Bugbot, Chat, Voice, and Grok Build are shares of that plan. Grok Build is the `grok` coding CLI.
+Cursor plan usage is off until you enable it on the Cursor tab or in Settings. Grok credits need a Grok CLI sign-in. In Terminal, run `grok login`. That writes `~/.grok/auth.json`. Opening grok.com does not. When the access token expires, Gaugelet refreshes it with the stored `refresh_token` and writes the new token fields back into that file. If refresh fails, run `grok` once or `grok login` again. The weekly number is one shared plan; Cursor, Grok Bot, Bugbot, Chat, Voice, and Grok Build are shares of that plan. Grok Build is the `grok` coding CLI.
 
 Check the sign-in without printing secrets:
 
@@ -61,7 +61,8 @@ Check the sign-in without printing secrets:
        if isinstance(value, dict):
            print(name, "fields:", ", ".join(sorted(value)))'
    ```
-4. Expect a top-level key starting with `https://auth.x.ai::` and, inside it, `key`, `expires_at`, `auth_mode`, and `user_id`. Do not paste the values. An `xai::api_key` entry is not enough. If `expires_at` is in the past, run `grok login` again. Gaugelet does not refresh tokens and does not read the keychain for Grok.
+4. Expect a top-level key starting with `https://auth.x.ai::` and, inside it, `key`, `expires_at`, `auth_mode`, `refresh_token`, and `user_id`. Do not paste the values. An `xai::api_key` entry is not enough. If `expires_at` is in the past, Gaugelet should refresh automatically on the next read. If the card says the session expired, run `grok` once; if it still asks you to sign in, run `grok login`. Gaugelet does not read the keychain for Grok.
+5. Gaugelet UI cards distinguish: missing sign-in (`grok login`), expired session that can still soft-refresh (`grok`), and refresh rejected (full `grok login` again).
 
 The Cursor row is separate from the Grok weekly pool. “Not signed in” means no `cursorAuth/accessToken` was in the Cursor desktop `state.vscdb`. “Token sealed” means the value is sealed and that app’s Keychain item could not be read: `Cursor Safe Storage` / `Cursor Key` for Cursor, or the Nightly or Insiders item named the same way. Open that Cursor app so the item exists. “Request failed” means a token was read and the usage request returned an HTTP status, which the row tooltip names. “Timed out” means that request did not answer within 12 seconds. The tooltip names the source it tried and never includes the token.
 

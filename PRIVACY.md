@@ -1,6 +1,6 @@
 # Gaugelet privacy notice
 
-Last updated: November 15, 2026
+Last updated: December 1, 2026
 
 ## Summary
 
@@ -9,7 +9,7 @@ Gaugelet is a local-first menu-bar app. It has no Gaugelet account, advertising,
 Gaugelet communicates with these external boundaries:
 
 1. The separately installed Codex CLI may contact OpenAI when Gaugelet asks its local App Server for allowance, reset/credit details, or optional token activity.
-2. If you enable Cursor plan usage, Gaugelet reads the local Cursor access token and, when present, the local Grok sign-in, and sends a read-only usage request to Cursor or xAI.
+2. If you enable Cursor plan usage, Gaugelet reads the local Cursor access token and, when present, the local Grok sign-in, sends a read-only usage request to Cursor or xAI, and may refresh the Grok CLI OIDC access token by writing updated token fields back into the local Grok `auth.json`.
 3. Sparkle may contact GitHub to check for and download Gaugelet updates.
 
 Gaugelet does not sell personal information.
@@ -58,9 +58,11 @@ The request is one of:
 
 The response is used for the included percent, a distinct Auto or API percent on older plans, the cycle end, an on-demand cap when one is returned, and a prepaid balance when an amount is returned. Missing amounts stay blank.
 
-Grok credits are read separately from the Cursor plan. Gaugelet reads one bearer from `$GROK_HOME/auth.json` when `GROK_HOME` is set, otherwise from `~/.grok/auth.json`. The current Grok CLI stores that bearer as `key` under an `https://auth.x.ai` entry, with `expires_at` and a `refresh_token` that Gaugelet does not use. A top-level `access_token` is still accepted. Gaugelet does not read the macOS keychain for Grok, does not refresh the token, and does not send an `xai::api_key` value.
+Grok credits are read separately from the Cursor plan. Gaugelet reads one bearer from `$GROK_HOME/auth.json` when `GROK_HOME` is set, otherwise from `~/.grok/auth.json`. The current Grok CLI stores that bearer as `key` under an `https://auth.x.ai` entry, with `expires_at` and a `refresh_token`. A top-level `access_token` is still accepted. Gaugelet does not read the macOS keychain for Grok and does not send an `xai::api_key` value.
 
-When the sign-in is usable, Gaugelet sends that bearer only to `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with the header `X-XAI-Token-Auth: xai-grok-cli`. If the same entry includes `user_id`, that identifier is sent as `x-userid` on this request and is not stored. The Cursor rows and the Grok rows are shown together when both sign-ins exist. They are not added into one percent. The token and `user_id` are held in memory for that request and are not written to preferences, logs, or a Gaugelet file.
+When the access token is past `expires_at` (with a short skew) or the billing request returns unauthorized, and the same entry still has a usable `refresh_token` plus an OIDC client id (`oidc_client_id` or the `https://auth.x.ai::<client id>` scope suffix), Gaugelet posts a standard OIDC refresh to `https://auth.x.ai/oauth2/token` (or that entry’s `oidc_issuer` token endpoint). On success it atomically rewrites only that entry’s `key`, `refresh_token`, and `expires_at` in the same `auth.json` file, preserving the file’s permissions when possible (otherwise `0600`). It does not change other keys, email, or user metadata. Token values are never logged, shown in the interface, or written to Gaugelet preferences. If refresh is rejected, Gaugelet asks you to run `grok login` again and does not keep trying with a dead refresh token.
+
+When the sign-in is usable, Gaugelet sends that bearer only to `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with the header `X-XAI-Token-Auth: xai-grok-cli`. If the same entry includes `user_id`, that identifier is sent as `x-userid` on this request and is not stored. The Cursor rows and the Grok rows are shown together when both sign-ins exist. They are not added into one percent. Aside from the Grok `auth.json` write-back above, the token and `user_id` are held in memory for that request and are not written to preferences, logs, or a Gaugelet file.
 
 **Manage usage** opens `https://grok.com/dashboard` for a weekly pool and Cursor’s spending dashboard for an older plan. Gaugelet does not buy credit, change plans, or redeem anything.
 

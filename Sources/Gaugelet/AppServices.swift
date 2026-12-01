@@ -168,7 +168,7 @@ enum GaugeletMenuBarStatus {
 
     private static func grokNeedsSignIn(_ snapshot: UsageSnapshot, poolID: String?) -> Bool {
         guard poolID == "cursor:grok-included" else { return false }
-        if case .login = snapshot.grokPanel { return true }
+        if snapshot.grokPanel?.indicatesSignedOut == true { return true }
         return false
     }
 

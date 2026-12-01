@@ -307,7 +307,7 @@ final class CursorPlanTests: XCTestCase {
             sourceDetail: "Test"
         )
         cursor.plan = .cursor
-        cursor.grokPanel = .login(
+        cursor.grokPanel = .missingLogin(
             reason: "No Grok sign-in was found in ~/.grok/auth.json.",
             pathLabel: "~/.grok/auth.json"
         )
@@ -383,7 +383,7 @@ final class CursorPlanTests: XCTestCase {
             grokAuthURL: auth
         )
         let credential = try locator.grokCredential(now: Date(timeIntervalSince1970: 1_800_000_000))
-        guard case .token(let token, let userID) = credential else {
+        guard case .token(let token, let userID, _) = credential else {
             return XCTFail("Expected the nested Grok key")
         }
         XCTAssertEqual(token, secret)
@@ -398,8 +398,24 @@ final class CursorPlanTests: XCTestCase {
             now: Date(timeIntervalSince1970: 1_800_000_000),
             pathLabel: "~/.grok/auth.json"
         )
-        guard case .unusable(let expiredMessage) = expiredCredential else {
-            return XCTFail("Expected an expired Grok sign-in")
+        guard case .refreshable(let material) = expiredCredential else {
+            return XCTFail("Expected an expired but refreshable Grok sign-in, got \(expiredCredential)")
+        }
+        XCTAssertEqual(material.refreshToken, refresh)
+        XCTAssertEqual(material.clientID, "b1a00492-073a-47ea-816f-4c329264a828")
+        XCTAssertTrue(material.canRefresh)
+        XCTAssertNil(try CursorCredentialLocator(cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"), grokAuthURL: authFile(directory, body: expired)).grokAccessToken(now: Date(timeIntervalSince1970: 1_800_000_000)))
+
+        let expiredNoRefresh = """
+        {"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"\(secret)","expires_at":"2020-01-02T00:00:00Z","auth_mode":"oidc"}}
+        """
+        let expiredDead = CursorPlanParser.grokCredential(
+            from: Data(expiredNoRefresh.utf8),
+            now: Date(timeIntervalSince1970: 1_800_000_000),
+            pathLabel: "~/.grok/auth.json"
+        )
+        guard case .unusable(let expiredMessage) = expiredDead else {
+            return XCTFail("Expected an expired Grok sign-in without refresh_token")
         }
         XCTAssertTrue(expiredMessage.contains("~/.grok/auth.json"))
         XCTAssertTrue(expiredMessage.contains("expires_at"))
@@ -408,7 +424,6 @@ final class CursorPlanTests: XCTestCase {
         XCTAssertTrue(expiredMessage.contains("key"))
         XCTAssertFalse(expiredMessage.contains(secret))
         XCTAssertFalse(expiredMessage.contains(refresh))
-        XCTAssertNil(try CursorCredentialLocator(cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"), grokAuthURL: authFile(directory, body: expired)).grokAccessToken(now: Date(timeIntervalSince1970: 1_800_000_000)))
 
         let apiKey = #"{"xai::api_key":{"key":"xai-secret-key","auth_mode":"api_key"}}"#
         let apiCredential = CursorPlanParser.grokCredential(
@@ -428,7 +443,7 @@ final class CursorPlanTests: XCTestCase {
             now: Date(timeIntervalSince1970: 1_800_000_000),
             pathLabel: "~/.grok/auth.json"
         )
-        guard case .token(let flatToken, _) = flatCredential else {
+        guard case .token(let flatToken, _, _) = flatCredential else {
             return XCTFail("Expected a legacy flat token")
         }
         XCTAssertEqual(flatToken, "flat-session-token")
@@ -630,7 +645,7 @@ final class CursorPlanTests: XCTestCase {
         XCTAssertTrue(snapshot.signedOutGuidance.contains("HTTP 401"))
         XCTAssertTrue(snapshot.signedOutGuidance.contains("Cursor desktop"))
         XCTAssertFalse(snapshot.signedOutGuidance.contains("expired-token"))
-        guard case .login(let reason, let path) = snapshot.grokPanel else {
+        guard case .missingLogin(let reason, let path) = snapshot.grokPanel else {
             XCTFail("Expected the missing Grok file to stay on its own card")
             return
         }
@@ -644,7 +659,7 @@ final class CursorPlanTests: XCTestCase {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
         let customAuth = try authFile(root.appendingPathComponent("grok-home", isDirectory: true), body: #"{"note":"shape"}"#)
         let custom = try await providerReading(auth: customAuth)
-        guard case .login(let customReason, let customPath) = custom.grokPanel else {
+        guard case .missingLogin(let customReason, let customPath) = custom.grokPanel else {
             XCTFail("Expected a Grok login card")
             return
         }
@@ -655,13 +670,254 @@ final class CursorPlanTests: XCTestCase {
 
         let homeAuth = try authFile(root.appendingPathComponent(".grok", isDirectory: true), body: #"{"note":"shape"}"#)
         let home = try await providerReading(auth: homeAuth)
-        guard case .login(let homeReason, let homePath) = home.grokPanel else {
+        guard case .missingLogin(let homeReason, let homePath) = home.grokPanel else {
             XCTFail("Expected a Grok login card")
             return
         }
         XCTAssertEqual(homePath, "~/.grok/auth.json")
         XCTAssertTrue(homeReason.contains("~/.grok/auth.json"))
         XCTAssertTrue(homeReason.contains("Keys present"))
+    }
+
+    func testExpiredGrokTokenRefreshesPersistsAndRetriesBilling() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828"
+        let body = """
+        {"\(scope)":{"key":"expired-access","refresh_token":"refresh-secret","expires_at":"2020-01-02T00:00:00Z","auth_mode":"oidc","user_id":"user-42","oidc_client_id":"b1a00492-073a-47ea-816f-4c329264a828","email":"hidden@example.com"}}
+        """
+        try Data(body.utf8).write(to: auth)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: auth.path)
+
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(
+                statusCode: 200,
+                body: Data(#"""
+                {"access_token":"fresh-access","refresh_token":"rotated-refresh","expires_in":3600}
+                """#.utf8)
+            ),
+            CursorPlanHTTPResponse(statusCode: 200, body: Data(#"""
+            {"config":{"creditUsagePercent":25,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-10-25T06:32:13.504Z"}}}
+            """#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+        let formBodies = await transport.formBodies
+
+        XCTAssertTrue(snapshot.isSignedIn)
+        XCTAssertEqual(snapshot.source, .grokPlan)
+        XCTAssertEqual(snapshot.limits.first { $0.id == "cursor:grok-included" }?.remainingPercent, 75)
+        XCTAssertNil(snapshot.grokPanel)
+        XCTAssertEqual(requested, [GrokOIDCRefresh.defaultTokenEndpoint, CursorPlanParser.grokBillingURL])
+        XCTAssertEqual(formBodies.count, 1)
+        XCTAssertTrue(formBodies[0].contains("grant_type=refresh_token"))
+        XCTAssertTrue(formBodies[0].contains("refresh_token=refresh-secret"))
+        XCTAssertFalse(formBodies[0].contains("fresh-access"))
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved[scope] as! [String: Any]
+        XCTAssertEqual(entry["key"] as? String, "fresh-access")
+        XCTAssertEqual(entry["refresh_token"] as? String, "rotated-refresh")
+        XCTAssertNotNil(entry["expires_at"] as? String)
+        XCTAssertEqual(entry["email"] as? String, "hidden@example.com")
+        XCTAssertEqual(entry["user_id"] as? String, "user-42")
+        let mode = try FileManager.default.attributesOfItem(atPath: auth.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+    }
+
+    func testGrokRefreshRejectionShowsReauthPanel() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let auth = try makeExpiredGrokAuth(directory: directory)
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 400, body: Data(#"""
+            {"error":"invalid_grant"}
+            """#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+
+        XCTAssertFalse(snapshot.isSignedIn)
+        guard case .reauthRequired(let reason, let path) = snapshot.grokPanel else {
+            return XCTFail("Expected reauth panel, got \(String(describing: snapshot.grokPanel))")
+        }
+        XCTAssertEqual(path, "$GROK_HOME/auth.json")
+        XCTAssertTrue(reason.localizedCaseInsensitiveContains("expired") || reason.localizedCaseInsensitiveContains("re-authenticate"))
+        XCTAssertEqual(requested, [GrokOIDCRefresh.defaultTokenEndpoint])
+        XCTAssertEqual(snapshot.grokPanel?.command, GrokPanel.loginCommand)
+    }
+
+    func testBillingUnauthorizedForcesOneRefreshThenSucceeds() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let auth = try makeGrokAuth(token: "stale-but-unexpired", directory: directory)
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 401, body: Data()),
+            CursorPlanHTTPResponse(
+                statusCode: 200,
+                body: Data(#"""
+                {"access_token":"after-force-refresh","expires_in":7200}
+                """#.utf8)
+            ),
+            CursorPlanHTTPResponse(statusCode: 200, body: Data(#"""
+            {"config":{"creditUsagePercent":10,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-10-25T06:32:13.504Z"}}}
+            """#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+        let bearers = await transport.bearers
+
+        XCTAssertTrue(snapshot.isSignedIn)
+        XCTAssertEqual(snapshot.limits.first { $0.id == "cursor:grok-included" }?.remainingPercent, 90)
+        XCTAssertEqual(requested, [
+            CursorPlanParser.grokBillingURL,
+            GrokOIDCRefresh.defaultTokenEndpoint,
+            CursorPlanParser.grokBillingURL
+        ])
+        XCTAssertEqual(bearers, ["stale-but-unexpired", "after-force-refresh"])
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved.values.compactMap { $0 as? [String: Any] }.first
+        XCTAssertEqual(entry?["key"] as? String, "after-force-refresh")
+    }
+
+    func testPersistRefreshedAuthUpdatesOnlyTokenFields() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::client-1"
+        let original = """
+        {"\(scope)":{"key":"old","refresh_token":"rt-old","expires_at":"2020-01-01T00:00:00Z","auth_mode":"oidc","user_id":"u1","email":"a@b.c"},"xai::api_key":{"key":"xai-keep"}}
+        """
+        try Data(original.utf8).write(to: auth)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o640)], ofItemAtPath: auth.path)
+
+        let expected = GrokOIDCMaterial(
+            accessToken: "old",
+            userID: "u1",
+            refreshToken: "rt-old",
+            clientID: "client-1",
+            tokenEndpoint: GrokOIDCRefresh.defaultTokenEndpoint,
+            scopeKey: scope,
+            expiresAt: Date(timeIntervalSince1970: 1_577_836_800)
+        )
+        let result = try GrokOIDCRefresh.persist(
+            at: auth,
+            expected: expected,
+            tokens: GrokRefreshedTokens(
+                accessToken: "new-access",
+                refreshToken: "rt-new",
+                expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
+            )
+        )
+        guard case .updated = result else {
+            return XCTFail("Expected an updated persist result")
+        }
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        XCTAssertEqual((saved["xai::api_key"] as? [String: Any])?["key"] as? String, "xai-keep")
+        let entry = saved[scope] as! [String: Any]
+        XCTAssertEqual(entry["key"] as? String, "new-access")
+        XCTAssertEqual(entry["refresh_token"] as? String, "rt-new")
+        XCTAssertEqual(entry["auth_mode"] as? String, "oidc")
+        XCTAssertEqual(entry["email"] as? String, "a@b.c")
+        XCTAssertEqual(entry["user_id"] as? String, "u1")
+        let mode = try FileManager.default.attributesOfItem(atPath: auth.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o640)
+    }
+
+    func testPersistSkipsWhenAuthFileChangedConcurrently() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::client-1"
+        let concurrent = """
+        {"\(scope)":{"key":"cli-fresh","refresh_token":"rt-cli","expires_at":"2030-01-01T00:00:00Z","auth_mode":"oidc","user_id":"other","email":"new@example.com"}}
+        """
+        try Data(concurrent.utf8).write(to: auth)
+
+        let expected = GrokOIDCMaterial(
+            accessToken: "old",
+            userID: "u1",
+            refreshToken: "rt-old",
+            clientID: "client-1",
+            tokenEndpoint: GrokOIDCRefresh.defaultTokenEndpoint,
+            scopeKey: scope,
+            expiresAt: Date(timeIntervalSince1970: 1_577_836_800)
+        )
+        let result = try GrokOIDCRefresh.persist(
+            at: auth,
+            expected: expected,
+            tokens: GrokRefreshedTokens(
+                accessToken: "stale-refresh-result",
+                refreshToken: "stale-rt",
+                expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
+            )
+        )
+        guard case .preservedConcurrent(let material) = result else {
+            return XCTFail("Expected concurrent session to be preserved")
+        }
+        XCTAssertEqual(material.accessToken, "cli-fresh")
+        XCTAssertEqual(material.refreshToken, "rt-cli")
+        XCTAssertEqual(material.userID, "other")
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved[scope] as! [String: Any]
+        XCTAssertEqual(entry["key"] as? String, "cli-fresh")
+        XCTAssertEqual(entry["refresh_token"] as? String, "rt-cli")
+        XCTAssertEqual(entry["email"] as? String, "new@example.com")
+        XCTAssertFalse((entry["key"] as? String) == "stale-refresh-result")
+    }
+
+    func testBillingUnauthorizedSoftRefreshFailureKeepsExpiredPanel() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let auth = try makeGrokAuth(token: "stale-but-unexpired", directory: directory)
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 401, body: Data()),
+            CursorPlanHTTPResponse(statusCode: 503, body: Data(#"{"error":"unavailable"}"#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        guard case .expiredRefreshable(let reason, _) = snapshot.grokPanel else {
+            return XCTFail("Expected soft-refresh panel after transient refresh failure, got \(String(describing: snapshot.grokPanel))")
+        }
+        XCTAssertTrue(reason.localizedCaseInsensitiveContains("HTTP 503") || reason.localizedCaseInsensitiveContains("refresh failed"))
+        XCTAssertEqual(snapshot.grokPanel?.command, GrokPanel.softRefreshCommand)
+        XCTAssertFalse(reason.localizedCaseInsensitiveContains("rejected after refresh"))
     }
 
     func testUnavailableCurrentPeriodFallsBackWithoutUsingTheMonthlySummary() async throws {
@@ -1065,9 +1321,17 @@ final class CursorPlanTests: XCTestCase {
         let folder = directory ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let body = """
-        {"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"\(token)","refresh_token":"do-not-use","expires_at":"2030-01-01T00:00:00Z","auth_mode":"oidc","user_id":"user-42"}}
+        {"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"\(token)","refresh_token":"do-not-use","expires_at":"2030-01-01T00:00:00Z","auth_mode":"oidc","user_id":"user-42","oidc_client_id":"b1a00492-073a-47ea-816f-4c329264a828"}}
         """
         return try authFile(folder, body: body)
+    }
+
+    private func makeExpiredGrokAuth(directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let body = """
+        {"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"expired-access","refresh_token":"refresh-secret","expires_at":"2020-01-02T00:00:00Z","auth_mode":"oidc","user_id":"user-42","oidc_client_id":"b1a00492-073a-47ea-816f-4c329264a828"}}
+        """
+        return try authFile(directory, body: body)
     }
 
     private func authFile(_ directory: URL, body: String) throws -> URL {
@@ -1096,6 +1360,10 @@ private struct TimeoutThenGrokTransport: CursorPlanTransport {
         {"config":{"creditUsagePercent":10,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-10-25T06:32:13.504Z"}}}
         """#.utf8))
     }
+
+    func postForm(url: URL, fields: [String: String]) async throws -> CursorPlanHTTPResponse {
+        throw CursorPlanError.invalidResponse
+    }
 }
 
 private actor SequenceTransport: CursorPlanTransport {
@@ -1103,6 +1371,7 @@ private actor SequenceTransport: CursorPlanTransport {
     private(set) var requested: [URL] = []
     private(set) var bearers: [String] = []
     private(set) var getHeaders: [[String: String]] = []
+    private(set) var formBodies: [String] = []
 
     init(responses: [CursorPlanHTTPResponse]) {
         self.responses = responses
@@ -1117,7 +1386,24 @@ private actor SequenceTransport: CursorPlanTransport {
 
     func get(url: URL, bearerToken: String, extraHeaders: [String: String]) async throws -> CursorPlanHTTPResponse {
         requested.append(url)
+        bearers.append(bearerToken)
         getHeaders.append(extraHeaders)
+        guard !responses.isEmpty else { throw CursorPlanError.invalidResponse }
+        return responses.removeFirst()
+    }
+
+    func postForm(url: URL, fields: [String: String]) async throws -> CursorPlanHTTPResponse {
+        requested.append(url)
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?")
+        let encoded = fields
+            .map { key, value in
+                let encodedKey = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+                let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "\(encodedKey)=\(encodedValue)"
+            }
+            .joined(separator: "&")
+        formBodies.append(encoded)
         guard !responses.isEmpty else { throw CursorPlanError.invalidResponse }
         return responses.removeFirst()
     }
