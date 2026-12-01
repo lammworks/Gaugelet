@@ -5,6 +5,7 @@ All notable Gaugelet changes are documented here. Gaugelet follows [Semantic Ver
 ## Unreleased
 
 - Grok OIDC access tokens are refreshed with `refresh_token` against `auth.x.ai` when expired or rejected, with an atomic write-back of only the token fields in `~/.grok/auth.json` / `$GROK_HOME/auth.json`. UI cards distinguish missing login, soft-refreshable expiry, and full re-auth.
+- Grok refresh posts only to the pinned `https://auth.x.ai/oauth2/token` allowlist (tampered `oidc_issuer` values are ignored), keeps one-shot refresh on the Cursor-error Grok fallback path, and writes `auth.json` under an exclusive lock with restrictive temp-file permissions before token bytes are written.
 
 ## [1.2.0-beta.1] - 2026-11-19
 

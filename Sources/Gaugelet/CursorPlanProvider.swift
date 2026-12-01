@@ -630,13 +630,15 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         // cannot stand in, so the last good reading can remain stale.
         if let cursorFailure {
             switch await resolveGrokAccess(grok) {
-            case .ready(let token, let userID, _):
+            case .ready(let token, let userID, let material):
+                // Keep refresh material so a usable refresh_token can recover on 401
+                // instead of giving up and rethrowing the Cursor error.
                 if let cursorProblem,
                    case .snapshot(let grokSnapshot)? = try? await fetchGrok(
                     token: token,
                     userID: userID,
-                    material: nil,
-                    forceRefreshOnUnauthorized: false,
+                    material: material,
+                    forceRefreshOnUnauthorized: true,
                     now: currentTime
                    ),
                    grokSnapshot.isSignedIn

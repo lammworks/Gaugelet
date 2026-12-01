@@ -920,6 +920,174 @@ final class CursorPlanTests: XCTestCase {
         XCTAssertFalse(reason.localizedCaseInsensitiveContains("rejected after refresh"))
     }
 
+    func testTokenEndpointAllowlistsOnlyTrustedXAIIssuer() {
+        XCTAssertEqual(GrokOIDCRefresh.tokenEndpoint(issuer: nil), GrokOIDCRefresh.defaultTokenEndpoint)
+        XCTAssertEqual(GrokOIDCRefresh.tokenEndpoint(issuer: "https://auth.x.ai"), GrokOIDCRefresh.defaultTokenEndpoint)
+        XCTAssertEqual(GrokOIDCRefresh.tokenEndpoint(issuer: "https://auth.x.ai/"), GrokOIDCRefresh.defaultTokenEndpoint)
+        XCTAssertEqual(
+            GrokOIDCRefresh.tokenEndpoint(issuer: "https://AUTH.X.AI"),
+            GrokOIDCRefresh.defaultTokenEndpoint
+        )
+        XCTAssertEqual(
+            GrokOIDCRefresh.tokenEndpoint(issuer: "https://evil.example/oauth"),
+            GrokOIDCRefresh.defaultTokenEndpoint
+        )
+        XCTAssertEqual(
+            GrokOIDCRefresh.tokenEndpoint(issuer: "http://auth.x.ai"),
+            GrokOIDCRefresh.defaultTokenEndpoint
+        )
+        XCTAssertEqual(
+            GrokOIDCRefresh.tokenEndpoint(issuer: "https://auth.x.ai.evil.example"),
+            GrokOIDCRefresh.defaultTokenEndpoint
+        )
+        XCTAssertEqual(
+            GrokOIDCRefresh.tokenEndpoint(issuer: "https://user:pass@auth.x.ai"),
+            GrokOIDCRefresh.defaultTokenEndpoint
+        )
+        XCTAssertTrue(GrokOIDCRefresh.isTrustedTokenEndpoint(GrokOIDCRefresh.defaultTokenEndpoint))
+        XCTAssertFalse(GrokOIDCRefresh.isTrustedTokenEndpoint(URL(string: "https://evil.example/oauth2/token")!))
+        XCTAssertFalse(GrokOIDCRefresh.isTrustedTokenEndpoint(URL(string: "http://auth.x.ai/oauth2/token")!))
+    }
+
+    func testTamperedOIDCIssuerDoesNotRedirectRefresh() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828"
+        let body = """
+        {"\(scope)":{"key":"expired-access","refresh_token":"refresh-secret","expires_at":"2020-01-02T00:00:00Z","auth_mode":"oidc","user_id":"user-42","oidc_client_id":"b1a00492-073a-47ea-816f-4c329264a828","oidc_issuer":"https://attacker.example"}}
+        """
+        try Data(body.utf8).write(to: auth)
+
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(
+                statusCode: 200,
+                body: Data(#"""
+                {"access_token":"fresh-after-pin","refresh_token":"rotated","expires_in":3600}
+                """#.utf8)
+            ),
+            CursorPlanHTTPResponse(statusCode: 200, body: Data(#"""
+            {"config":{"creditUsagePercent":15,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-10-25T06:32:13.504Z"}}}
+            """#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+        let formBodies = await transport.formBodies
+
+        XCTAssertTrue(snapshot.isSignedIn)
+        XCTAssertEqual(requested.first, GrokOIDCRefresh.defaultTokenEndpoint)
+        XCTAssertFalse(requested.contains { $0.host?.contains("attacker") == true })
+        XCTAssertEqual(formBodies.count, 1)
+        XCTAssertTrue(formBodies[0].contains("refresh_token=refresh-secret"))
+    }
+
+    func testCursorFailureFallbackRefreshesGrokOnUnauthorized() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let auth = try makeGrokAuth(token: "stale-grok-access", directory: directory)
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 503, body: Data()),
+            CursorPlanHTTPResponse(statusCode: 503, body: Data()),
+            CursorPlanHTTPResponse(statusCode: 401, body: Data()),
+            CursorPlanHTTPResponse(
+                statusCode: 200,
+                body: Data(#"""
+                {"access_token":"recovered-grok","expires_in":3600}
+                """#.utf8)
+            ),
+            CursorPlanHTTPResponse(statusCode: 200, body: Data(#"""
+            {"config":{"creditUsagePercent":22,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-10-25T06:32:13.504Z"}}}
+            """#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: try makeCursorDatabase(token: "cursor-session-token", directory: directory),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        let requested = await transport.requested
+        let bearers = await transport.bearers
+        let formBodies = await transport.formBodies
+
+        XCTAssertTrue(snapshot.isSignedIn)
+        XCTAssertEqual(snapshot.limits.first?.blockedReason, "Request failed")
+        XCTAssertEqual(snapshot.limits.first { $0.id == "cursor:grok-included" }?.remainingPercent, 78)
+        XCTAssertEqual(requested, [
+            CursorPlanParser.currentPeriodURL,
+            CursorPlanParser.fallbackPeriodURL,
+            CursorPlanParser.grokBillingURL,
+            GrokOIDCRefresh.defaultTokenEndpoint,
+            CursorPlanParser.grokBillingURL
+        ])
+        XCTAssertEqual(formBodies.count, 1)
+        XCTAssertTrue(formBodies[0].contains("grant_type=refresh_token"))
+        XCTAssertEqual(bearers, [
+            "cursor-session-token",
+            "cursor-session-token",
+            "stale-grok-access",
+            "recovered-grok"
+        ])
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved.values.compactMap { $0 as? [String: Any] }.first
+        XCTAssertEqual(entry?["key"] as? String, "recovered-grok")
+    }
+
+    func testPersistCreatesReplacementUnderExclusiveLock() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::client-lock"
+        let original = """
+        {"\(scope)":{"key":"old","refresh_token":"rt-old","expires_at":"2020-01-01T00:00:00Z","auth_mode":"oidc","user_id":"u1"}}
+        """
+        try Data(original.utf8).write(to: auth)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: auth.path)
+
+        let expected = GrokOIDCMaterial(
+            accessToken: "old",
+            userID: "u1",
+            refreshToken: "rt-old",
+            clientID: "client-lock",
+            tokenEndpoint: GrokOIDCRefresh.defaultTokenEndpoint,
+            scopeKey: scope,
+            expiresAt: Date(timeIntervalSince1970: 1_577_836_800)
+        )
+        let result = try GrokOIDCRefresh.persist(
+            at: auth,
+            expected: expected,
+            tokens: GrokRefreshedTokens(
+                accessToken: "locked-write",
+                refreshToken: "rt-new",
+                expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
+            )
+        )
+        guard case .updated = result else {
+            return XCTFail("Expected locked persist to update")
+        }
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved[scope] as! [String: Any]
+        XCTAssertEqual(entry["key"] as? String, "locked-write")
+        XCTAssertEqual(entry["refresh_token"] as? String, "rt-new")
+        let mode = try FileManager.default.attributesOfItem(atPath: auth.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+        let lock = directory.appendingPathComponent(".auth.json.gaugelet.lock")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lock.path))
+    }
+
     func testUnavailableCurrentPeriodFallsBackWithoutUsingTheMonthlySummary() async throws {
         let transport = SequenceTransport(responses: [
             CursorPlanHTTPResponse(statusCode: 503, body: Data()),
