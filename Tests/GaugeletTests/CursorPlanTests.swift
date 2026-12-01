@@ -818,15 +818,27 @@ final class CursorPlanTests: XCTestCase {
         try Data(original.utf8).write(to: auth)
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o640)], ofItemAtPath: auth.path)
 
-        try GrokOIDCRefresh.persist(
-            at: auth,
+        let expected = GrokOIDCMaterial(
+            accessToken: "old",
+            userID: "u1",
+            refreshToken: "rt-old",
+            clientID: "client-1",
+            tokenEndpoint: GrokOIDCRefresh.defaultTokenEndpoint,
             scopeKey: scope,
+            expiresAt: Date(timeIntervalSince1970: 1_577_836_800)
+        )
+        let result = try GrokOIDCRefresh.persist(
+            at: auth,
+            expected: expected,
             tokens: GrokRefreshedTokens(
                 accessToken: "new-access",
                 refreshToken: "rt-new",
                 expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
             )
         )
+        guard case .updated = result else {
+            return XCTFail("Expected an updated persist result")
+        }
 
         let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
         XCTAssertEqual((saved["xai::api_key"] as? [String: Any])?["key"] as? String, "xai-keep")
@@ -838,6 +850,74 @@ final class CursorPlanTests: XCTestCase {
         XCTAssertEqual(entry["user_id"] as? String, "u1")
         let mode = try FileManager.default.attributesOfItem(atPath: auth.path)[.posixPermissions] as? NSNumber
         XCTAssertEqual(mode?.intValue, 0o640)
+    }
+
+    func testPersistSkipsWhenAuthFileChangedConcurrently() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let auth = directory.appendingPathComponent("auth.json")
+        let scope = "https://auth.x.ai::client-1"
+        let concurrent = """
+        {"\(scope)":{"key":"cli-fresh","refresh_token":"rt-cli","expires_at":"2030-01-01T00:00:00Z","auth_mode":"oidc","user_id":"other","email":"new@example.com"}}
+        """
+        try Data(concurrent.utf8).write(to: auth)
+
+        let expected = GrokOIDCMaterial(
+            accessToken: "old",
+            userID: "u1",
+            refreshToken: "rt-old",
+            clientID: "client-1",
+            tokenEndpoint: GrokOIDCRefresh.defaultTokenEndpoint,
+            scopeKey: scope,
+            expiresAt: Date(timeIntervalSince1970: 1_577_836_800)
+        )
+        let result = try GrokOIDCRefresh.persist(
+            at: auth,
+            expected: expected,
+            tokens: GrokRefreshedTokens(
+                accessToken: "stale-refresh-result",
+                refreshToken: "stale-rt",
+                expiresAt: Date(timeIntervalSince1970: 2_000_000_000)
+            )
+        )
+        guard case .preservedConcurrent(let material) = result else {
+            return XCTFail("Expected concurrent session to be preserved")
+        }
+        XCTAssertEqual(material.accessToken, "cli-fresh")
+        XCTAssertEqual(material.refreshToken, "rt-cli")
+        XCTAssertEqual(material.userID, "other")
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: auth)) as! [String: Any]
+        let entry = saved[scope] as! [String: Any]
+        XCTAssertEqual(entry["key"] as? String, "cli-fresh")
+        XCTAssertEqual(entry["refresh_token"] as? String, "rt-cli")
+        XCTAssertEqual(entry["email"] as? String, "new@example.com")
+        XCTAssertFalse((entry["key"] as? String) == "stale-refresh-result")
+    }
+
+    func testBillingUnauthorizedSoftRefreshFailureKeepsExpiredPanel() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let auth = try makeGrokAuth(token: "stale-but-unexpired", directory: directory)
+        let transport = SequenceTransport(responses: [
+            CursorPlanHTTPResponse(statusCode: 401, body: Data()),
+            CursorPlanHTTPResponse(statusCode: 503, body: Data(#"{"error":"unavailable"}"#.utf8))
+        ])
+        let provider = CursorPlanProvider(
+            locator: CursorCredentialLocator(
+                cursorDatabaseURL: directory.appendingPathComponent("missing.vscdb"),
+                grokAuthURL: auth
+            ),
+            transport: transport,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        let snapshot = try await provider.fetchSnapshot()
+        guard case .expiredRefreshable(let reason, _) = snapshot.grokPanel else {
+            return XCTFail("Expected soft-refresh panel after transient refresh failure, got \(String(describing: snapshot.grokPanel))")
+        }
+        XCTAssertTrue(reason.localizedCaseInsensitiveContains("HTTP 503") || reason.localizedCaseInsensitiveContains("refresh failed"))
+        XCTAssertEqual(snapshot.grokPanel?.command, GrokPanel.softRefreshCommand)
+        XCTAssertFalse(reason.localizedCaseInsensitiveContains("rejected after refresh"))
     }
 
     func testUnavailableCurrentPeriodFallsBackWithoutUsingTheMonthlySummary() async throws {

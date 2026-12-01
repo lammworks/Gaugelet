@@ -63,6 +63,12 @@ enum GrokOIDCRefreshError: Equatable, LocalizedError, Sendable {
     }
 }
 
+enum GrokPersistResult: Equatable, Sendable {
+    case updated
+    /// Another process changed the same scope while refresh was in flight.
+    case preservedConcurrent(GrokOIDCMaterial)
+}
+
 enum GrokOIDCRefresh {
     static let defaultIssuer = "https://auth.x.ai"
     static let defaultTokenEndpoint = URL(string: "https://auth.x.ai/oauth2/token")!
@@ -176,11 +182,15 @@ enum GrokOIDCRefresh {
     /// Atomically updates only `key`, `refresh_token`, and `expires_at` on one scope entry.
     /// Preserves the existing file mode when readable; otherwise uses `0o600`.
     /// Never logs token values.
+    ///
+    /// Before writing, re-reads the file and confirms the scope still holds the same
+    /// access/refresh tokens that were used for this refresh. If `grok login` or the
+    /// CLI refreshed the same entry concurrently, the newer session is preserved.
     static func persist(
         at authURL: URL,
-        scopeKey: String,
+        expected: GrokOIDCMaterial,
         tokens: GrokRefreshedTokens
-    ) throws {
+    ) throws -> GrokPersistResult {
         let data: Data
         do {
             data = try Data(contentsOf: authURL)
@@ -189,9 +199,21 @@ enum GrokOIDCRefresh {
         }
         guard data.count <= 262_144,
               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              var entry = root[scopeKey] as? [String: Any]
+              var entry = root[expected.scopeKey] as? [String: Any]
         else {
             throw GrokOIDCRefreshError.persistFailed
+        }
+
+        let currentAccess = stringField(entry, "key")
+            ?? stringField(entry, "access_token")
+            ?? stringField(entry, "accessToken")
+            ?? stringField(entry, "token")
+        let currentRefresh = stringField(entry, "refresh_token")
+        if !sameOptionalToken(currentAccess, expected.accessToken)
+            || !sameOptionalToken(currentRefresh, expected.refreshToken)
+        {
+            let concurrent = material(from: entry, scopeKey: expected.scopeKey, fallbackEndpoint: expected.tokenEndpoint)
+            return .preservedConcurrent(concurrent)
         }
 
         entry["key"] = tokens.accessToken
@@ -202,7 +224,7 @@ enum GrokOIDCRefresh {
             entry.removeValue(forKey: "expires_at")
             entry.removeValue(forKey: "expiresAt")
         }
-        root[scopeKey] = entry
+        root[expected.scopeKey] = entry
 
         let encoded: Data
         do {
@@ -230,6 +252,53 @@ enum GrokOIDCRefresh {
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             throw GrokOIDCRefreshError.persistFailed
+        }
+        return .updated
+    }
+
+    static func material(
+        from entry: [String: Any],
+        scopeKey: String,
+        fallbackEndpoint: URL = defaultTokenEndpoint
+    ) -> GrokOIDCMaterial {
+        let issuer = stringField(entry, "oidc_issuer")
+            ?? (scopeKey.hasPrefix("https://auth.x.ai") ? defaultIssuer : nil)
+        let refresh = stringField(entry, "refresh_token")
+        let access = stringField(entry, "key")
+            ?? stringField(entry, "access_token")
+            ?? stringField(entry, "accessToken")
+            ?? stringField(entry, "token")
+        let endpoint: URL
+        if let issuer, !issuer.isEmpty {
+            endpoint = tokenEndpoint(issuer: issuer)
+        } else {
+            endpoint = fallbackEndpoint
+        }
+        return GrokOIDCMaterial(
+            accessToken: access.flatMap { CursorPlanParser.acceptedToken($0) },
+            userID: CursorPlanParser.safeUserID(entry["user_id"] ?? entry["userId"]),
+            refreshToken: refresh.flatMap { CursorPlanParser.acceptedToken($0) },
+            clientID: clientID(from: entry, scopeKey: scopeKey),
+            tokenEndpoint: endpoint,
+            scopeKey: scopeKey,
+            expiresAt: CursorPlanParser.parseDate(entry["expires_at"]) ?? CursorPlanParser.parseDate(entry["expiresAt"])
+        )
+    }
+
+    private static func stringField(_ entry: [String: Any], _ key: String) -> String? {
+        guard let raw = entry[key] as? String else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func sameOptionalToken(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (left?, right?):
+            return left == right
+        default:
+            return false
         }
     }
 

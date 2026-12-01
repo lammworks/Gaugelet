@@ -632,7 +632,7 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
             switch await resolveGrokAccess(grok) {
             case .ready(let token, let userID, _):
                 if let cursorProblem,
-                   let grokSnapshot = try? await fetchGrok(
+                   case .snapshot(let grokSnapshot)? = try? await fetchGrok(
                     token: token,
                     userID: userID,
                     material: nil,
@@ -659,23 +659,47 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         switch await resolveGrokAccess(grok) {
         case .ready(let token, let userID, let material):
             do {
-                let grokSnapshot = try await fetchGrok(
+                switch try await fetchGrok(
                     token: token,
                     userID: userID,
                     material: material,
                     forceRefreshOnUnauthorized: true,
                     now: currentTime
-                )
-                if grokSnapshot.isSignedIn {
+                ) {
+                case .snapshot(let grokSnapshot) where grokSnapshot.isSignedIn:
                     let reading = cursorProblem.map {
                         CursorPlanParser.withCursorStatus(grokSnapshot, title: $0.title, hint: $0.hint)
                     } ?? grokSnapshot
                     return identified(reading, tokens: [token])
+                case .snapshot(let grokSnapshot):
+                    if let cursorSnapshot {
+                        return CursorPlanParser.withGrokPanel(cursorSnapshot, rejectedGrokLogin())
+                    }
+                    return CursorPlanParser.withGrokPanel(grokSnapshot, rejectedGrokLogin())
+                case .panel(let panel):
+                    if let cursorSnapshot {
+                        return CursorPlanParser.withGrokPanel(cursorSnapshot, panel)
+                    }
+                    return CursorPlanParser.withGrokPanel(
+                        CursorPlanParser.signedOutSnapshot(
+                            now: currentTime,
+                            source: .grokPlan,
+                            detail: panel.reason ?? "Run `grok login` in Terminal."
+                        ),
+                        panel
+                    )
+                case .unavailable(let message):
+                    if let cursorSnapshot {
+                        return identified(
+                            CursorPlanParser.withGrokPanel(
+                                CursorPlanParser.withNotice(cursorSnapshot, notice: message),
+                                .status(message)
+                            ),
+                            tokens: cursorToken.map { [$0] } ?? []
+                        )
+                    }
+                    throw CursorPlanError.grokResponse(message)
                 }
-                if let cursorSnapshot {
-                    return CursorPlanParser.withGrokPanel(cursorSnapshot, rejectedGrokLogin())
-                }
-                return CursorPlanParser.withGrokPanel(grokSnapshot, rejectedGrokLogin())
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? "Grok usage could not be read."
                 if let cursorSnapshot {
@@ -811,26 +835,42 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         if alreadyRefreshed {
             return .panel(rejectedGrokLogin())
         }
-        do {
-            let tokens = try await GrokOIDCRefresh.refresh(material: material, transport: transport)
             do {
-                try GrokOIDCRefresh.persist(
-                    at: locator.grokAuthURL,
-                    scopeKey: material.scopeKey,
-                    tokens: tokens
-                )
-            } catch {
-                return .panel(expiredRefreshablePanel(
-                    material,
-                    detail: "Grok refreshed the sign-in, but \(grokPathLabel) could not be updated. Run `grok` once, then refresh."
-                ))
-            }
-            var updated = material
-            updated.accessToken = tokens.accessToken
-            updated.refreshToken = tokens.refreshToken
-            updated.expiresAt = tokens.expiresAt
-            return .ready(token: tokens.accessToken, userID: material.userID, material: updated)
-        } catch let error as GrokOIDCRefreshError {
+                let tokens = try await GrokOIDCRefresh.refresh(material: material, transport: transport)
+                do {
+                    switch try GrokOIDCRefresh.persist(
+                        at: locator.grokAuthURL,
+                        expected: material,
+                        tokens: tokens
+                    ) {
+                    case .updated:
+                        var updated = material
+                        updated.accessToken = tokens.accessToken
+                        updated.refreshToken = tokens.refreshToken
+                        updated.expiresAt = tokens.expiresAt
+                        return .ready(token: tokens.accessToken, userID: material.userID, material: updated)
+                    case .preservedConcurrent(let concurrent):
+                        if let access = concurrent.accessToken,
+                           !GrokOIDCRefresh.isAccessExpired(concurrent.expiresAt, now: Date())
+                        {
+                            return .ready(
+                                token: access,
+                                userID: concurrent.userID ?? material.userID,
+                                material: concurrent
+                            )
+                        }
+                        return .panel(expiredRefreshablePanel(
+                            concurrent,
+                            detail: "Grok sign-in in \(grokPathLabel) changed while refreshing. Run `grok` once, then refresh."
+                        ))
+                    }
+                } catch {
+                    return .panel(expiredRefreshablePanel(
+                        material,
+                        detail: "Grok refreshed the sign-in, but \(grokPathLabel) could not be updated. Run `grok` once, then refresh."
+                    ))
+                }
+            } catch let error as GrokOIDCRefreshError {
             if error.requiresFullLogin {
                 return .panel(reauthPanel(
                     message: error.errorDescription
@@ -874,21 +914,38 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
             )
         case .ready(let token, let userID, let material):
             do {
-                let grokSnapshot = try await fetchGrok(
+                switch try await fetchGrok(
                     token: token,
                     userID: userID,
                     material: material,
                     forceRefreshOnUnauthorized: true,
                     now: now
-                )
-                guard grokSnapshot.isSignedIn else {
+                ) {
+                case .snapshot(let grokSnapshot) where grokSnapshot.isSignedIn:
+                    let identity = cursorToken.map { [$0] } ?? []
+                    return identified(
+                        CursorPlanParser.combine(cursor: cursorSnapshot, grok: grokSnapshot),
+                        tokens: identity
+                    )
+                case .snapshot:
                     return identified(
                         CursorPlanParser.withGrokPanel(cursorSnapshot, rejectedGrokLogin()),
                         tokens: cursorToken.map { [$0] } ?? []
                     )
+                case .panel(let panel):
+                    return identified(
+                        CursorPlanParser.withGrokPanel(cursorSnapshot, panel),
+                        tokens: cursorToken.map { [$0] } ?? []
+                    )
+                case .unavailable(let message):
+                    return identified(
+                        CursorPlanParser.withGrokPanel(
+                            CursorPlanParser.withNotice(cursorSnapshot, notice: message),
+                            .status(message)
+                        ),
+                        tokens: cursorToken.map { [$0] } ?? []
+                    )
                 }
-                let identity = cursorToken.map { [$0] } ?? []
-                return identified(CursorPlanParser.combine(cursor: cursorSnapshot, grok: grokSnapshot), tokens: identity)
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? "Grok usage could not be read."
                 return identified(
@@ -956,13 +1013,19 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         )
     }
 
+    private enum GrokFetchOutcome: Sendable {
+        case snapshot(UsageSnapshot)
+        case panel(GrokPanel)
+        case unavailable(String)
+    }
+
     private func fetchGrok(
         token: String,
         userID: String?,
         material: GrokOIDCMaterial?,
         forceRefreshOnUnauthorized: Bool,
         now: Date
-    ) async throws -> UsageSnapshot {
+    ) async throws -> GrokFetchOutcome {
         var headers = ["X-XAI-Token-Auth": "xai-grok-cli"]
         if let userID {
             headers["x-userid"] = userID
@@ -974,7 +1037,7 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
         )
         switch CursorPlanParser.interpretGrok(statusCode: response.statusCode, body: response.body, now: now) {
         case .snapshot(let snapshot):
-            return snapshot
+            return .snapshot(snapshot)
         case .signedOut(let snapshot):
             if forceRefreshOnUnauthorized,
                let material,
@@ -989,11 +1052,13 @@ struct CursorPlanProvider: CursorPlanFetching, Sendable {
                         forceRefreshOnUnauthorized: false,
                         now: now
                     )
-                case .panel, .unavailable:
-                    return snapshot
+                case .panel(let panel):
+                    return .panel(panel)
+                case .unavailable(let message):
+                    return .unavailable(message)
                 }
             }
-            return snapshot
+            return .snapshot(snapshot)
         case .retryFallback:
             throw CursorPlanError.grokResponse(CursorPlanParser.grokHTTPMessage(statusCode: response.statusCode))
         case .failed(let error):
@@ -1733,7 +1798,7 @@ enum CursorPlanParser {
         return nil
     }
 
-    private static func safeUserID(_ value: Any?) -> String? {
+    static func safeUserID(_ value: Any?) -> String? {
         guard let raw = value as? String else { return nil }
         let userID = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...128).contains(userID.count),
