@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Materials needed to refresh a Grok Build CLI OIDC session and write it back
@@ -33,6 +34,7 @@ enum GrokOIDCRefreshError: Equatable, LocalizedError, Sendable {
     case invalidResponse
     case timedOut
     case persistFailed
+    case untrustedTokenEndpoint
 
     var errorDescription: String? {
         switch self {
@@ -50,12 +52,14 @@ enum GrokOIDCRefreshError: Equatable, LocalizedError, Sendable {
             "Grok token refresh timed out."
         case .persistFailed:
             "Grok refreshed the sign-in, but auth.json could not be updated."
+        case .untrustedTokenEndpoint:
+            "Grok refresh refused: token endpoint is not a trusted xAI issuer."
         }
     }
 
     var requiresFullLogin: Bool {
         switch self {
-        case .reauthRequired, .missingRefreshToken, .missingClientID:
+        case .reauthRequired, .missingRefreshToken, .missingClientID, .untrustedTokenEndpoint:
             true
         case .httpStatus, .invalidResponse, .timedOut, .persistFailed:
             false
@@ -72,16 +76,47 @@ enum GrokPersistResult: Equatable, Sendable {
 enum GrokOIDCRefresh {
     static let defaultIssuer = "https://auth.x.ai"
     static let defaultTokenEndpoint = URL(string: "https://auth.x.ai/oauth2/token")!
+    /// Hosts that may receive a Grok OIDC refresh_token. Scheme must be https.
+    static let trustedIssuerHosts: Set<String> = ["auth.x.ai"]
     /// Refresh slightly before wall-clock expiry so billing does not race a just-expired JWT.
     static let accessTokenExpirySkew: TimeInterval = 60
 
+    /// Resolves a token endpoint only for allowlisted https issuers. Unknown,
+    /// http, or host-mismatched `oidc_issuer` values fall back to the pinned
+    /// xAI endpoint so a tampered auth.json cannot redirect the refresh_token.
     static func tokenEndpoint(issuer: String?) -> URL {
         let trimmed = issuer?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let trimmed, !trimmed.isEmpty else { return defaultTokenEndpoint }
         if trimmed == defaultIssuer { return defaultTokenEndpoint }
-        return URL(string: "\(trimmed)/oauth2/token") ?? defaultTokenEndpoint
+        guard let endpoint = trustedTokenEndpoint(fromIssuer: trimmed) else {
+            return defaultTokenEndpoint
+        }
+        return endpoint
+    }
+
+    /// True when `url` is an https token endpoint on an allowlisted issuer host.
+    static func isTrustedTokenEndpoint(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        guard components.scheme?.lowercased() == "https" else { return false }
+        guard components.user == nil, components.password == nil else { return false }
+        guard let host = components.host?.lowercased(),
+              trustedIssuerHosts.contains(host)
+        else {
+            return false
+        }
+        if let port = components.port, port != 443 {
+            return false
+        }
+        let path = components.path
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        guard path == "oauth2/token" else { return false }
+        guard components.query == nil, components.fragment == nil else { return false }
+        return true
     }
 
     static func clientID(from entry: [String: Any], scopeKey: String) -> String? {
@@ -113,10 +148,20 @@ enum GrokOIDCRefresh {
             throw GrokOIDCRefreshError.missingClientID
         }
 
+        // Defense in depth: never POST refresh_token except to a trusted endpoint.
+        let endpoint: URL
+        if isTrustedTokenEndpoint(material.tokenEndpoint) {
+            endpoint = material.tokenEndpoint
+        } else if isTrustedTokenEndpoint(defaultTokenEndpoint) {
+            endpoint = defaultTokenEndpoint
+        } else {
+            throw GrokOIDCRefreshError.untrustedTokenEndpoint
+        }
+
         let response: CursorPlanHTTPResponse
         do {
             response = try await transport.postForm(
-                url: material.tokenEndpoint,
+                url: endpoint,
                 fields: [
                     "grant_type": "refresh_token",
                     "refresh_token": refreshToken,
@@ -183,10 +228,53 @@ enum GrokOIDCRefresh {
     /// Preserves the existing file mode when readable; otherwise uses `0o600`.
     /// Never logs token values.
     ///
-    /// Before writing, re-reads the file and confirms the scope still holds the same
-    /// access/refresh tokens that were used for this refresh. If `grok login` or the
-    /// CLI refreshed the same entry concurrently, the newer session is preserved.
+    /// Holds an exclusive lock for the full read/compare/write so concurrent Gaugelet
+    /// refreshes cannot interleave. Before writing, re-reads the file and confirms the
+    /// scope still holds the same access/refresh tokens that were used for this refresh.
+    /// If `grok login` or the CLI refreshed the same entry concurrently, the newer
+    /// session is preserved.
     static func persist(
+        at authURL: URL,
+        expected: GrokOIDCMaterial,
+        tokens: GrokRefreshedTokens
+    ) throws -> GrokPersistResult {
+        try withAuthFileLock(at: authURL) {
+            try persistLocked(at: authURL, expected: expected, tokens: tokens)
+        }
+    }
+
+    static func material(
+        from entry: [String: Any],
+        scopeKey: String,
+        fallbackEndpoint: URL = defaultTokenEndpoint
+    ) -> GrokOIDCMaterial {
+        let issuer = stringField(entry, "oidc_issuer")
+            ?? (scopeKey.hasPrefix("https://auth.x.ai") ? defaultIssuer : nil)
+        let refresh = stringField(entry, "refresh_token")
+        let access = stringField(entry, "key")
+            ?? stringField(entry, "access_token")
+            ?? stringField(entry, "accessToken")
+            ?? stringField(entry, "token")
+        let endpoint: URL
+        if let issuer, !issuer.isEmpty {
+            endpoint = tokenEndpoint(issuer: issuer)
+        } else if isTrustedTokenEndpoint(fallbackEndpoint) {
+            endpoint = fallbackEndpoint
+        } else {
+            endpoint = defaultTokenEndpoint
+        }
+        return GrokOIDCMaterial(
+            accessToken: access.flatMap { CursorPlanParser.acceptedToken($0) },
+            userID: CursorPlanParser.safeUserID(entry["user_id"] ?? entry["userId"]),
+            refreshToken: refresh.flatMap { CursorPlanParser.acceptedToken($0) },
+            clientID: clientID(from: entry, scopeKey: scopeKey),
+            tokenEndpoint: endpoint,
+            scopeKey: scopeKey,
+            expiresAt: CursorPlanParser.parseDate(entry["expires_at"]) ?? CursorPlanParser.parseDate(entry["expiresAt"])
+        )
+    }
+
+    private static func persistLocked(
         at authURL: URL,
         expected: GrokOIDCMaterial,
         tokens: GrokRefreshedTokens
@@ -239,11 +327,13 @@ enum GrokOIDCRefresh {
             .appendingPathComponent(".\(authURL.lastPathComponent).gaugelet-\(UUID().uuidString).tmp")
 
         do {
-            try encoded.write(to: temporary, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: mode)],
-                ofItemAtPath: temporary.path
-            )
+            try writeCredentialFile(encoded, to: temporary, mode: 0o600)
+            if mode != 0o600 {
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: mode)],
+                    ofItemAtPath: temporary.path
+                )
+            }
             _ = try FileManager.default.replaceItemAt(authURL, withItemAt: temporary)
             try? FileManager.default.setAttributes(
                 [.posixPermissions: NSNumber(value: mode)],
@@ -256,33 +346,75 @@ enum GrokOIDCRefresh {
         return .updated
     }
 
-    static func material(
-        from entry: [String: Any],
-        scopeKey: String,
-        fallbackEndpoint: URL = defaultTokenEndpoint
-    ) -> GrokOIDCMaterial {
-        let issuer = stringField(entry, "oidc_issuer")
-            ?? (scopeKey.hasPrefix("https://auth.x.ai") ? defaultIssuer : nil)
-        let refresh = stringField(entry, "refresh_token")
-        let access = stringField(entry, "key")
-            ?? stringField(entry, "access_token")
-            ?? stringField(entry, "accessToken")
-            ?? stringField(entry, "token")
-        let endpoint: URL
-        if let issuer, !issuer.isEmpty {
-            endpoint = tokenEndpoint(issuer: issuer)
-        } else {
-            endpoint = fallbackEndpoint
+    /// Creates `url` with restrictive permissions before writing credential bytes.
+    private static func writeCredentialFile(_ data: Data, to url: URL, mode: Int) throws {
+        let path = url.path
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(mode))
+        guard fd >= 0 else {
+            throw GrokOIDCRefreshError.persistFailed
         }
-        return GrokOIDCMaterial(
-            accessToken: access.flatMap { CursorPlanParser.acceptedToken($0) },
-            userID: CursorPlanParser.safeUserID(entry["user_id"] ?? entry["userId"]),
-            refreshToken: refresh.flatMap { CursorPlanParser.acceptedToken($0) },
-            clientID: clientID(from: entry, scopeKey: scopeKey),
-            tokenEndpoint: endpoint,
-            scopeKey: scopeKey,
-            expiresAt: CursorPlanParser.parseDate(entry["expires_at"]) ?? CursorPlanParser.parseDate(entry["expiresAt"])
-        )
+        defer { close(fd) }
+
+        var written = 0
+        let bytes = [UInt8](data)
+        while written < bytes.count {
+            let result = bytes.withUnsafeBufferPointer { buffer -> Int in
+                guard let base = buffer.baseAddress else { return -1 }
+                return write(fd, base.advanced(by: written), bytes.count - written)
+            }
+            if result < 0 {
+                throw GrokOIDCRefreshError.persistFailed
+            }
+            written += result
+        }
+        if fchmod(fd, mode_t(mode)) != 0 {
+            throw GrokOIDCRefreshError.persistFailed
+        }
+    }
+
+    /// Exclusive advisory lock covering read/compare/write for one auth.json.
+    private static func withAuthFileLock<T>(at authURL: URL, _ body: () throws -> T) throws -> T {
+        let lockURL = authURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(authURL.lastPathComponent).gaugelet.lock")
+        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw GrokOIDCRefreshError.persistFailed
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        guard flock(fd, LOCK_EX) == 0 else {
+            throw GrokOIDCRefreshError.persistFailed
+        }
+        return try body()
+    }
+
+    private static func trustedTokenEndpoint(fromIssuer issuer: String) -> URL? {
+        guard let components = URLComponents(string: issuer) else { return nil }
+        guard components.scheme?.lowercased() == "https" else { return nil }
+        guard components.user == nil, components.password == nil else { return nil }
+        guard let host = components.host?.lowercased(),
+              trustedIssuerHosts.contains(host)
+        else {
+            return nil
+        }
+        if let port = components.port, port != 443 {
+            return nil
+        }
+        let path = components.path
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Issuer must be the origin (or empty path). Reject nested paths that would
+        // invent a different token URL shape.
+        guard path.isEmpty else { return nil }
+        guard components.query == nil, components.fragment == nil else { return nil }
+
+        var endpoint = URLComponents()
+        endpoint.scheme = "https"
+        endpoint.host = host
+        endpoint.path = "/oauth2/token"
+        return endpoint.url
     }
 
     private static func stringField(_ entry: [String: Any], _ key: String) -> String? {
